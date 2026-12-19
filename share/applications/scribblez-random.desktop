@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pen randomizer
+GenericName=Scribblez pressure randomizer
+Comment=Randomize pen pressure in every app, with presets
+Keywords=pen;pressure;random;jitter;tablet;scribblez;
+Exec=@BINDIR@/scribblez-random
+Icon=input-tablet
+Terminal=false
+Categories=Graphics;Settings;

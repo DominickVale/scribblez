@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Scribblez pen pressure curve, edited as a graph.
+
+Edits the curve of the filter "Scribblez: pressure curve" (Scribblez OpenTabletDriver plugin).
+Horizontal = how hard the pen presses, vertical = the pressure apps get. Drag points, double-click
+to add one, right-click a point to remove it. Every change goes to the pen live (settings.json is
+rewritten and loaded into the daemon with `otd load`), so there is nothing to save. The dot shows
+the pen's current pressure on the curve (read from the tablet's own stylus device, before OTD).
+The curve between points is a monotone cubic (Fritsch-Carlson), the same as in the filter: keep
+both in sync (otd/PressureCurve.cs). Colors: the "colors" setting of ~/.config/scribblez/settings.json.
+Note: the OpenTabletDriver window sends its own copy of the settings on Apply; if it was open
+while you changed the curve here, reopen it before applying there, or it puts the old curve back.
+"""
+import fcntl
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import threading
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "scribblez"))
+from scribblez_common import OTD_CURVE, OTD_SETTINGS, ensure_otd_filters, rgba, tokens  # noqa: E402
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import GLib, Gdk, Gtk  # noqa: E402
+
+SETTINGS = OTD_SETTINGS
+FILTER = OTD_CURVE
+MARGIN = 34
+HIT = 12            # px: grab radius of a point
+EV_FMT = "llHHi"
+EV_SIZE = struct.calcsize(EV_FMT)
+EV_ABS, ABS_PRESSURE = 3, 24
+
+
+# ---- curve (same math as PressureCurve.cs) --------------------------------------------------
+
+def parse(text):
+    pts = []
+    for p in re.split(r"[\s;]+", text.strip()):
+        if "," in p:
+            x, y = p.split(",")[:2]
+            pts.append((min(max(float(x), 0), 1), min(max(float(y), 0), 1)))
+    pts.sort()
+    if not pts or pts[0][0] > 0:
+        pts.insert(0, (0.0, 0.0))
+    if pts[-1][0] < 1:
+        pts.append((1.0, pts[-1][1]))
+    clean = []
+    for p in pts:
+        if clean and p[0] - clean[-1][0] < 1e-6:
+            clean[-1] = p
+        else:
+            clean.append(p)
+    return clean if len(clean) >= 2 else [(0.0, 0.0), (1.0, 1.0)]
+
+
+def fmt(pts):
+    return " ".join(f"{x:.3f},{y:.3f}" for x, y in pts)
+
+
+def tangents(xs, ys):
+    n = len(xs)
+    d = [(ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]) for i in range(n - 1)]
+    m = [0.0] * n
+    m[0], m[-1] = d[0], d[-1]
+    for i in range(1, n - 1):
+        m[i] = 0.0 if d[i - 1] * d[i] <= 0 else (d[i - 1] + d[i]) / 2
+    for i in range(n - 1):
+        if d[i] == 0:
+            m[i] = m[i + 1] = 0.0
+            continue
+        a, b = m[i] / d[i], m[i + 1] / d[i]
+        s = a * a + b * b
+        if s > 9:
+            t = 3 / s ** 0.5
+            m[i], m[i + 1] = t * a * d[i], t * b * d[i]
+    return m
+
+
+def evaluate(pts, x):
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    m = tangents(xs, ys)
+    i = 0
+    while i < len(xs) - 2 and x > xs[i + 1]:
+        i += 1
+    h = xs[i + 1] - xs[i]
+    t = (x - xs[i]) / h
+    t2, t3 = t * t, t * t * t
+    y = ((2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h * m[i]
+         + (-2 * t3 + 3 * t2) * ys[i + 1] + (t3 - t2) * h * m[i + 1])
+    return min(max(y, 0.0), 1.0)
+
+
+# ---- OpenTabletDriver settings ----------------------------------------------------------------
+
+def read_curve():
+    try:
+        s = json.load(open(SETTINGS))
+        for prof in s.get("Profiles", []):
+            for f in prof.get("Filters", []):
+                if f.get("Path") == FILTER:
+                    for st in f.get("Settings", []):
+                        if st.get("Property") == "Curve":
+                            return parse(str(st.get("Value") or "0,0 1,1"))
+    except (OSError, ValueError):
+        pass
+    return [(0.0, 0.0), (1.0, 1.0)]
+
+
+def write_curve(pts):
+    """Put the curve into settings.json (filter added and enabled if missing), then load it."""
+    ensure_otd_filters(load_now=False)
+    s = json.load(open(SETTINGS))
+    value = fmt(pts)
+    for prof in s.get("Profiles", []):
+        filters = prof.setdefault("Filters", [])
+        f = next((f for f in filters if f.get("Path") == FILTER), None)
+        if f is None:
+            f = {"Path": FILTER, "Settings": [], "Enable": True}
+            filters.append(f)
+        f["Enable"] = True
+        st = next((st for st in f["Settings"] if st.get("Property") == "Curve"), None)
+        if st is None:
+            f["Settings"].append({"Property": "Curve", "Value": value})
+        else:
+            st["Value"] = value
+    tmp = SETTINGS + ".scribblez.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(s, fh, indent=2)
+    os.replace(tmp, SETTINGS)
+    return subprocess.run(["otd", "load", SETTINGS], capture_output=True, text=True).returncode == 0
+
+
+# ---- the pen's raw pressure (tablet stylus device, before OTD) ------------------------------
+
+def find_stylus():
+    """(event node, max pressure) of the tablet's own stylus device (not OTD's virtual tablet)."""
+    best = None
+    for name_file in sorted(os.listdir("/sys/class/input")):
+        if not name_file.startswith("event"):
+            continue
+        try:
+            name = open(f"/sys/class/input/{name_file}/device/name").read().strip()
+            abs_bits = int(open(f"/sys/class/input/{name_file}/device/capabilities/abs").read().split()[-1], 16)
+        except (OSError, ValueError):
+            continue
+        if "OpenTabletDriver" in name or not abs_bits >> ABS_PRESSURE & 1:
+            continue
+        path = f"/dev/input/{name_file}"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            buf = bytearray(24)
+            fcntl.ioctl(fd, 0x80184540 + ABS_PRESSURE, buf)     # EVIOCGABS(ABS_PRESSURE)
+            maxp = struct.unpack("6i", buf)[2]
+        except OSError:
+            continue
+        if best is None or "Stylus" in name and "Stylus" not in best[2]:
+            if best:
+                os.close(best[0])
+            best = (fd, maxp, name)
+        else:
+            os.close(fd)
+    return best
+
+
+# ---- window -----------------------------------------------------------------------------------
+
+class Graph(Gtk.DrawingArea):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.drag = None
+        self.hover = None
+        self.set_size_request(420, 420)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                        | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("draw", self.on_draw)
+        self.connect("button-press-event", self.on_press)
+        self.connect("button-release-event", self.on_release)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("leave-notify-event", lambda *_: self.set_hover(None))
+
+    # graph box in widget pixels
+    def box(self):
+        w, h = self.get_allocated_width(), self.get_allocated_height()
+        side = min(w, h) - 2 * MARGIN
+        return (w - side) / 2, (h - side) / 2, side
+
+    def to_px(self, x, y):
+        bx, by, s = self.box()
+        return bx + x * s, by + (1 - y) * s
+
+    def to_val(self, px, py):
+        bx, by, s = self.box()
+        return min(max((px - bx) / s, 0), 1), min(max(1 - (py - by) / s, 0), 1)
+
+    def hit(self, px, py):
+        for i, (x, y) in enumerate(self.app.pts):
+            qx, qy = self.to_px(x, y)
+            if (qx - px) ** 2 + (qy - py) ** 2 <= HIT * HIT:
+                return i
+        return None
+
+    def set_hover(self, i):
+        if i != self.hover:
+            self.hover = i
+            self.queue_draw()
+
+    def on_press(self, _w, ev):
+        pts = self.app.pts
+        i = self.hit(ev.x, ev.y)
+        if ev.button == 3:
+            if i is not None and 0 < i < len(pts) - 1:
+                del pts[i]
+                self.hover = None
+                self.app.changed()
+            return True
+        if ev.button != 1:
+            return False
+        if ev.type == Gdk.EventType._2BUTTON_PRESS:
+            if i is None:
+                x, y = self.to_val(ev.x, ev.y)
+                if 0.01 < x < 0.99 and all(abs(x - p[0]) > 0.02 for p in pts):
+                    pts.append((x, y))
+                    pts.sort()
+                    self.app.changed()
+            return True
+        if i is not None:
+            self.drag = i
+        return True
+
+    def on_release(self, _w, ev):
+        if ev.button == 1 and self.drag is not None:
+            self.drag = None
+            self.app.changed(final=True)
+        return True
+
+    def on_motion(self, _w, ev):
+        if self.drag is None:
+            self.set_hover(self.hit(ev.x, ev.y))
+            return True
+        pts, i = self.app.pts, self.drag
+        x, y = self.to_val(ev.x, ev.y)
+        if i == 0:
+            x = 0.0
+        elif i == len(pts) - 1:
+            x = 1.0
+        else:
+            x = min(max(x, pts[i - 1][0] + 0.02), pts[i + 1][0] - 0.02)
+        pts[i] = (x, y)
+        self.app.changed()
+        return True
+
+    def on_draw(self, _w, cr):
+        c = self.app.colors
+        bx, by, s = self.box()
+        cr.set_source_rgba(*rgba(c.get("bg-opaque", "#141414")))
+        cr.paint()
+        # grid
+        cr.set_line_width(1)
+        cr.set_source_rgba(*rgba(c.get("field-border", "#ffffff14")))
+        for k in range(5):
+            v = round(bx + s * k / 4) + 0.5
+            cr.move_to(v, by); cr.line_to(v, by + s)
+            v = round(by + s * k / 4) + 0.5
+            cr.move_to(bx, v); cr.line_to(bx + s, v)
+        cr.stroke()
+        # straight line for reference
+        cr.set_source_rgba(*rgba(c.get("muted", "#8c8c8c"), 0.45))
+        cr.set_dash([4, 4])
+        cr.move_to(bx, by + s); cr.line_to(bx + s, by)
+        cr.stroke()
+        cr.set_dash([])
+        # axis labels
+        cr.select_font_face("SF Pro Text")
+        cr.set_font_size(11)
+        cr.set_source_rgba(*rgba(c.get("muted", "#8c8c8c")))
+        for text, x, y in (("pen force", bx + s - 52, by + s + 20), ("light", bx, by + s + 20),
+                           ("pressure", bx - 26, by - 10)):
+            cr.move_to(x, y); cr.show_text(text)
+        # curve
+        pts = self.app.pts
+        cr.set_source_rgba(*rgba(c.get("accent", "#daa520")))
+        cr.set_line_width(2.2)
+        steps = 200
+        for k in range(steps + 1):
+            x = k / steps
+            px, py = self.to_px(x, evaluate(pts, x))
+            cr.line_to(px, py) if k else cr.move_to(px, py)
+        cr.stroke()
+        # live pen pressure
+        if self.app.pen is not None and self.app.pen > 0:
+            x = self.app.pen
+            y = evaluate(pts, x)
+            px, py = self.to_px(x, y)
+            cr.set_source_rgba(*rgba(c.get("accent", "#daa520"), 0.35))
+            cr.set_line_width(1)
+            cr.move_to(px, by + s); cr.line_to(px, py); cr.line_to(bx, py)
+            cr.stroke()
+            cr.set_source_rgba(*rgba(c.get("fg", "#e8e8e8")))
+            cr.arc(px, py, 5, 0, 6.2832)
+            cr.fill()
+            cr.set_font_size(11)
+            cr.move_to(bx + 6, by + 16)
+            cr.show_text(f"pen {x:.0%}  →  pressure {y:.0%}")
+        # points
+        for i, (x, y) in enumerate(pts):
+            px, py = self.to_px(x, y)
+            active = i in (self.hover, self.drag)
+            cr.set_source_rgba(*rgba(c.get("bg-opaque", "#141414")))
+            cr.arc(px, py, 7 if active else 5.5, 0, 6.2832)
+            cr.fill_preserve()
+            cr.set_source_rgba(*rgba(c.get("accent", "#daa520")))
+            cr.set_line_width(2)
+            cr.stroke()
+
+
+class App:
+    def __init__(self):
+        self.colors = tokens()
+        self.pts = read_curve()
+        self.pen = None
+        self.applying = False
+        self.pending = False
+        self.timer = None
+
+        GLib.set_prgname("scribblez-pressure")
+        win = self.win = Gtk.Window(title="Pen pressure")
+        win.set_default_size(460, 540)
+        win.connect("destroy", Gtk.main_quit)
+        win.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and win.destroy())
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(10)
+        self.graph = Graph(self)
+        box.pack_start(self.graph, True, True, 0)
+
+        row = Gtk.Box(spacing=8)
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_line_wrap(True)
+        row.pack_start(self.status, True, True, 0)
+        reset = Gtk.Button(label="Straight line")
+        reset.set_can_focus(False)
+        reset.connect("clicked", lambda *_: self.reset())
+        row.pack_end(reset, False, False, 0)
+        box.pack_start(row, False, False, 0)
+        win.add(box)
+        self.style()
+        self.show_status("Drag points · double-click adds one · right-click removes one")
+
+        stylus = find_stylus()
+        if stylus:
+            self.pen_fd, self.pen_max, _name = stylus
+            GLib.io_add_watch(self.pen_fd, GLib.IO_IN, self.on_pen)
+        GLib.timeout_add_seconds(2, self.follow_theme)
+        win.show_all()
+
+    def style(self):
+        c = self.colors
+        css = Gtk.CssProvider()
+        css.load_from_data(f"""
+            window {{ background: {c.get('bg-opaque', '#141414')[:7]}; }}
+            label {{ color: {c.get('muted', '#8c8c8c')[:7]}; font: 10pt "SF Pro Text"; }}
+            button {{ background: {c.get('bg-field', '#1f1f1f')[:7]}; color: {c.get('fg', '#e8e8e8')[:7]};
+                      border: 1px solid {c.get('field-border', '#ffffff14')[:7]}; border-radius: 6px;
+                      box-shadow: none; padding: 4px 12px; background-image: none; }}
+            button:hover {{ border-color: {c.get('accent', '#daa520')[:7]}; }}
+        """.encode())
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def follow_theme(self):
+        new = tokens()
+        if new and new != self.colors:
+            self.colors = new
+            self.style()
+            self.graph.queue_draw()
+        return True
+
+    def show_status(self, text):
+        self.status.set_text(text)
+
+    def reset(self):
+        self.pts[:] = [(0.0, 0.0), (1.0, 1.0)]
+        self.changed(final=True)
+
+    def changed(self, final=False):
+        self.graph.queue_draw()
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(0 if final else 250, self.apply)
+
+    def apply(self):
+        self.timer = None
+        if self.applying:
+            self.pending = True
+            return False
+        self.applying = True
+        pts = list(self.pts)
+
+        def work():
+            try:
+                ok = write_curve(pts)
+            except (OSError, ValueError) as e:
+                ok = False
+                print("scribblez-pressure:", e)
+            GLib.idle_add(self.applied, ok)
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def applied(self, ok):
+        self.applying = False
+        if not ok:
+            self.show_status("Couldn't load the curve into OpenTabletDriver (is the daemon running?)")
+        if self.pending:
+            self.pending = False
+            self.apply()
+        return False
+
+    def on_pen(self, fd, _cond):
+        try:
+            data = os.read(fd, EV_SIZE * 64)
+        except BlockingIOError:
+            return True
+        except OSError:
+            self.pen = None
+            return False                         # tablet unplugged
+        for i in range(0, len(data) - EV_SIZE + 1, EV_SIZE):
+            _s, _u, t, code, value = struct.unpack(EV_FMT, data[i:i + EV_SIZE])
+            if t == EV_ABS and code == ABS_PRESSURE and self.pen_max > 0:
+                self.pen = value / self.pen_max
+                self.graph.queue_draw()
+        return True
+
+
+if __name__ == "__main__":
+    App()
+    Gtk.main()

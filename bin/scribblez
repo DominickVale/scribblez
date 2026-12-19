@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Scribblez: drawing tools for pen displays and tablets on Hyprland.
+
+  scribblez                 general settings window (same as `settings`)
+  scribblez setup           add the Scribblez filters to OpenTabletDriver and copy the example menu
+  scribblez status          what is installed and running
+  scribblez get KEY | set KEY VALUE     general settings (~/.config/scribblez/settings.json)
+
+The tools: scribblez-random (pressure randomizer), scribblez-pressure (pressure curve),
+scribblez-sketch (gesture drawing reference overlay), scribblez-menu (radial pen menu daemon).
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "scribblez"))
+from scribblez_common import (CONFIG_DIR, GENERAL, OTD_CURVE, OTD_PENFX, OTD_SETTINGS,  # noqa: E402
+                              cssc, ensure_otd_filters, load_settings, save_settings, theme_stamp, tokens)
+
+BINDIR = os.path.dirname(os.path.realpath(__file__))
+SHARE = os.path.normpath(os.path.join(BINDIR, "..", "share", "scribblez"))
+MENU_CONF = os.path.join(CONFIG_DIR, "menu.conf")
+OTD_PLUGIN = os.path.join(os.path.dirname(OTD_SETTINGS), "Plugins", "Scribblez", "Scribblez.dll")
+
+
+def example_menu():
+    for p in (os.path.join(SHARE, "menu.conf"),
+              os.path.normpath(os.path.join(BINDIR, "..", "examples", "menu.conf"))):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def copy_menu():
+    """Copy the example menu to ~/.config/scribblez/menu.conf if there is none yet."""
+    if os.path.exists(MENU_CONF):
+        return MENU_CONF
+    src = example_menu()
+    if not src:
+        return None
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    shutil.copyfile(src, MENU_CONF)
+    return MENU_CONF
+
+
+def run_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def menu_running():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        s.connect(os.path.join(run_dir(), "scribblez-menu.sock"))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def ydotool_socket():
+    return os.environ.get("YDOTOOL_SOCKET") or os.path.join(run_dir(), ".ydotool_socket")
+
+
+def otd_filters():
+    """Which Scribblez filters are in OpenTabletDriver's settings (and enabled)."""
+    found = set()
+    try:
+        for prof in json.load(open(OTD_SETTINGS)).get("Profiles", []):
+            for f in prof.get("Filters", []):
+                if f.get("Path") in (OTD_CURVE, OTD_PENFX) and f.get("Enable", True):
+                    found.add(f["Path"])
+    except (OSError, ValueError):
+        return None
+    return found
+
+
+def checks():
+    """[(ok, text)] for the status line / `scribblez status`."""
+    out = []
+    out.append((os.path.exists(OTD_PLUGIN), "OpenTabletDriver plugin installed" if os.path.exists(OTD_PLUGIN)
+                else f"OpenTabletDriver plugin missing ({OTD_PLUGIN}): make install-otd"))
+    f = otd_filters()
+    if f is None:
+        out.append((False, f"Can't read {OTD_SETTINGS} (is OpenTabletDriver set up?)"))
+    else:
+        ok = {OTD_CURVE, OTD_PENFX} <= f
+        out.append((ok, "Filters on in OpenTabletDriver" if ok else "Filters not on in OpenTabletDriver: scribblez setup"))
+    m = menu_running()
+    out.append((m, "Pen menu daemon running" if m else "Pen menu daemon not running: start scribblez-menu"))
+    y = os.path.exists(ydotool_socket())
+    out.append((y, "ydotoold found (Super + pen drag, right click)" if y
+                else "ydotoold not running: Super + pen drag and the pen right click need it"))
+    return out
+
+
+def parse_value(key, text):
+    d = GENERAL[key]
+    if isinstance(d, bool):
+        return text.lower() in ("1", "true", "yes", "on")
+    if isinstance(d, (int, float)):
+        return type(d)(float(text))
+    if isinstance(d, list):
+        return [x.strip() for x in text.split(",") if x.strip()]
+    return text
+
+
+def cli(args):
+    cmd = args[0]
+    if cmd == "setup":
+        if ensure_otd_filters():
+            print("OpenTabletDriver: Scribblez filters added and loaded")
+        else:
+            print(f"OpenTabletDriver: can't read {OTD_SETTINGS}; open OpenTabletDriver once, then run this again")
+        path = copy_menu()
+        print(f"Menu: {path}" if path else "Menu: no example menu found")
+        if not os.path.exists(os.path.join(CONFIG_DIR, "settings.json")):
+            save_settings(load_settings())
+        for ok, text in checks():
+            print(("  ok  " if ok else "  --  ") + text)
+    elif cmd == "status":
+        for ok, text in checks():
+            print(("  ok  " if ok else "  --  ") + text)
+        print(json.dumps(load_settings(), indent=2))
+    elif cmd == "get" and len(args) == 2 and args[1] in GENERAL:
+        print(json.dumps(load_settings()[args[1]]))
+    elif cmd == "set" and len(args) == 3 and args[1] in GENERAL:
+        s = load_settings()
+        try:
+            s[args[1]] = parse_value(args[1], args[2])
+        except ValueError as e:
+            sys.exit(f"scribblez: bad value: {e}")
+        save_settings(s)
+    else:
+        sys.exit(__doc__[__doc__.index("  scribblez "):__doc__.index("\nThe tools")])
+
+
+# ---- settings window ------------------------------------------------------------------------
+
+def gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import GLib, Gdk, Gtk
+
+    class App:
+        def __init__(self):
+            self.cfg = load_settings()
+            self.theme = theme_stamp(self.cfg)
+            self.css = None
+            GLib.set_prgname("scribblez")
+            win = self.win = Gtk.Window(title="Scribblez")
+            win.set_default_size(340, 470)
+            win.connect("destroy", Gtk.main_quit)
+            win.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and win.destroy())
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            box.set_border_width(10)
+            title = Gtk.Label(label="Scribblez", xalign=0)
+            title.get_style_context().add_class("title")
+            box.pack_start(title, False, False, 0)
+
+            self.section(box, "Pen gestures", "What the pen does with keys held. Works in every app.")
+            grid = self.grid(box)
+            self.switch(grid, 0, "menu", "Pen menu", "A stroke started with Super (+ Shift) held opens the radial menu")
+            self.switch(grid, 1, "menu_shift", "Menu needs Shift", "On: Super + Shift + pen. Off: Super + pen")
+            self.switch(grid, 2, "super_drag", "Super + pen drags",
+                        "Super (without Shift) + pen drag moves windows, like Super + mouse drag (needs ydotoold)")
+            self.combo(grid, 3, "right_click_button", "Right click", [(0, "Off"), (1, "Pen button 1"),
+                                                                      (2, "Pen button 2"), (3, "Pen button 3")],
+                       "Pen button that clicks like the right mouse button (needs ydotoold)")
+
+            self.section(box, "Look", "Colors of every Scribblez window and the menu.")
+            grid = self.grid(box)
+            self.colors_row(grid, 0)
+
+            self.section(box, "Advanced", None)
+            grid = self.grid(box)
+            self.entry(grid, 0, "keyboards", "Keyboards",
+                       "Keyboards to read Super / Shift from, by name, comma separated. Empty = all keyboards "
+                       "(a key remapper's virtual keyboard is the one that knows remapped keys)")
+            self.spin(grid, 1, "tip_threshold", "Tip threshold", 0, 20, 0.5,
+                      "OpenTabletDriver's tip activation threshold in %: the randomizer never lifts a pressed "
+                      "pen below it")
+
+            self.section(box, "Tools", None)
+            tools = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=4, row_spacing=4,
+                                max_children_per_line=3)
+            for label, cmd in (("Randomizer", ["scribblez-random"]), ("Pressure curve", ["scribblez-pressure"]),
+                               ("Sketch reference", ["scribblez-sketch"]), ("Edit menu", None)):
+                b = Gtk.Button(label=label)
+                b.set_can_focus(False)
+                b.connect("clicked", lambda _b, c=cmd: self.launch(c))
+                tools.add(b)
+            box.pack_start(tools, False, False, 0)
+
+            self.status = Gtk.Label(xalign=0)
+            self.status.set_line_wrap(True)
+            self.status.get_style_context().add_class("hint")
+            box.pack_end(self.status, False, False, 0)
+
+            win.add(box)
+            self.style()
+            self.refresh_status()
+            GLib.timeout_add_seconds(2, self.follow)
+            win.show_all()
+
+        # ---- rows ----
+
+        def section(self, box, title, sub):
+            head = Gtk.Label(label=title, xalign=0)
+            head.get_style_context().add_class("section")
+            box.pack_start(head, False, False, 0)
+            if sub:
+                s = Gtk.Label(label=sub, xalign=0)
+                s.set_line_wrap(True)
+                s.get_style_context().add_class("hint")
+                box.pack_start(s, False, False, 0)
+
+        def grid(self, box):
+            g = Gtk.Grid(column_spacing=8, row_spacing=4)
+            box.pack_start(g, False, False, 0)
+            return g
+
+        def label(self, grid, row, text, tip):
+            lab = Gtk.Label(label=text, xalign=0, width_chars=16)
+            lab.set_tooltip_text(tip)
+            grid.attach(lab, 0, row, 1, 1)
+
+        def switch(self, grid, row, key, text, tip):
+            self.label(grid, row, text, tip)
+            sw = Gtk.Switch(active=bool(self.cfg[key]), halign=Gtk.Align.START, valign=Gtk.Align.CENTER)
+            sw.set_tooltip_text(tip)
+            sw.connect("notify::active", lambda w, _p: self.put(key, w.get_active()))
+            grid.attach(sw, 1, row, 1, 1)
+
+        def combo(self, grid, row, key, text, options, tip):
+            self.label(grid, row, text, tip)
+            cb = Gtk.ComboBoxText(halign=Gtk.Align.START)
+            cb.set_tooltip_text(tip)
+            for value, name in options:
+                cb.append(str(value), name)
+            cb.set_active_id(str(self.cfg[key]))
+            cb.connect("changed", lambda w: self.put(key, int(w.get_active_id())))
+            grid.attach(cb, 1, row, 1, 1)
+
+        def entry(self, grid, row, key, text, tip):
+            self.label(grid, row, text, tip)
+            e = Gtk.Entry(text=", ".join(self.cfg[key]), placeholder_text="all keyboards", hexpand=True)
+            e.set_tooltip_text(tip)
+            e.connect("changed", lambda w: self.put(key, parse_value(key, w.get_text())))
+            grid.attach(e, 1, row, 1, 1)
+
+        def spin(self, grid, row, key, text, lo, hi, step, tip):
+            self.label(grid, row, text, tip)
+            adj = Gtk.Adjustment(value=float(self.cfg[key]), lower=lo, upper=hi, step_increment=step)
+            sp = Gtk.SpinButton(adjustment=adj, digits=1, halign=Gtk.Align.START)
+            sp.set_tooltip_text(tip)
+            sp.connect("value-changed", lambda w: self.put(key, round(w.get_value(), 1)))
+            grid.attach(sp, 1, row, 1, 1)
+
+        def colors_row(self, grid, row):
+            tip = "Dark, light, or a file of color tokens (name: #rrggbb[aa]; e.g. a rofi theme) that is followed live"
+            self.label(grid, row, "Colors", tip)
+            rowbox = Gtk.Box(spacing=4)
+            cb = self.colors_cb = Gtk.ComboBoxText()
+            cb.set_tooltip_text(tip)
+            for value, name in (("dark", "Dark"), ("light", "Light"), ("file", "From a file")):
+                cb.append(value, name)
+            cur = self.cfg["colors"]
+            cb.set_active_id(cur if cur in ("dark", "light") else "file")
+            cb.connect("changed", self.colors_changed)
+            rowbox.pack_start(cb, False, False, 0)
+            self.colors_file = Gtk.Label(xalign=0, ellipsize=1)   # start
+            self.colors_file.get_style_context().add_class("hint")
+            rowbox.pack_start(self.colors_file, True, True, 0)
+            grid.attach(rowbox, 1, row, 1, 1)
+            self.show_colors_file()
+
+        def show_colors_file(self):
+            c = self.cfg["colors"]
+            self.colors_file.set_text("" if c in ("dark", "light") else c)
+            self.colors_file.set_tooltip_text(None if c in ("dark", "light") else c)
+
+        def colors_changed(self, cb):
+            which = cb.get_active_id()
+            if which != "file":
+                self.put("colors", which)
+            else:
+                dlg = Gtk.FileChooserNative(title="Color tokens file", transient_for=self.win,
+                                            action=Gtk.FileChooserAction.OPEN)
+                if dlg.run() == Gtk.ResponseType.ACCEPT:
+                    home = os.path.expanduser("~")
+                    path = dlg.get_filename()
+                    self.put("colors", "~" + path[len(home):] if path.startswith(home + "/") else path)
+                else:
+                    cur = self.cfg["colors"]
+                    cb.set_active_id(cur if cur in ("dark", "light") else "file")
+            self.show_colors_file()
+
+        # ---- actions ----
+
+        def put(self, key, value):
+            if self.cfg.get(key) == value:
+                return
+            self.cfg[key] = value
+            save_settings(self.cfg)
+            self.follow()
+
+        def launch(self, cmd):
+            if cmd is None:
+                path = copy_menu()
+                if path:
+                    subprocess.Popen(["xdg-open", path], start_new_session=True)
+                return
+            exe = os.path.join(BINDIR, cmd[0])
+            subprocess.Popen([exe if os.path.exists(exe) else cmd[0]] + cmd[1:], start_new_session=True)
+
+        def refresh_status(self):
+            bad = [t for ok, t in checks() if not ok]
+            self.status.set_text("\n".join(bad) if bad else "Everything is set up and running.")
+
+        def follow(self):
+            stamp = theme_stamp(load_settings())
+            if stamp != self.theme:
+                self.theme = stamp
+                self.style()
+            self.refresh_status()
+            return True
+
+        def style(self):
+            t = tokens(self.cfg)
+            c = lambda k: cssc(t[k])
+            css = Gtk.CssProvider()
+            css.load_from_data(f"""
+                window {{ background: {c('bg-opaque')}; }}
+                label {{ color: {c('fg')}; font: 7.5pt "SF Pro Text"; }}
+                label.title {{ font: 8.5pt "SF Pro Text"; font-weight: 600; }}
+                label.section {{ color: {c('accent')}; font-weight: 600; margin-top: 6px; }}
+                label.hint {{ color: {c('muted')}; font: 7pt "SF Pro Text"; }}
+                button, combobox button {{ background: {c('bg-field')}; color: {c('fg')};
+                          border: 1px solid {c('field-border')}; border-radius: 6px; box-shadow: none;
+                          padding: 1px 6px; min-height: 0; background-image: none; font: 7.5pt "SF Pro Text"; }}
+                button:hover {{ border-color: {c('accent')}; }}
+                switch {{ background: {c('bg-field')}; border: 1px solid {c('field-border')};
+                          border-radius: 9px; min-height: 14px; min-width: 30px; font-size: 0; }}
+                switch:checked {{ background: {c('accent')}; }}
+                switch slider {{ background: {c('fg')}; border: none; border-radius: 7px; box-shadow: none;
+                                 min-width: 14px; min-height: 14px; margin: 0; }}
+                combobox arrow {{ min-width: 10px; min-height: 10px; }}
+                menuitem, menu {{ font: 7.5pt "SF Pro Text"; }}
+                entry, spinbutton {{ background: {c('bg-field')}; color: {c('fg')};
+                         border: 1px solid {c('field-border')}; border-radius: 6px; font: 7.5pt "SF Pro Text";
+                         min-height: 0; padding: 1px 6px; }}
+                spinbutton entry {{ border: none; padding: 1px 4px; }}
+                spinbutton button {{ border: none; padding: 0 4px; }}
+                flowboxchild {{ padding: 0; }}
+            """.encode())
+            screen = Gdk.Screen.get_default()
+            if self.css:
+                Gtk.StyleContext.remove_provider_for_screen(screen, self.css)
+            self.css = css
+            Gtk.StyleContext.add_provider_for_screen(screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    App()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] not in ("settings", "gui"):
+        cli(sys.argv[1:])
+    else:
+        gui()

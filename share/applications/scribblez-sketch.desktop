@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Quick Sketch
+GenericName=Gesture drawing reference
+Comment=Timed reference images (figures, nudes, hands, feet, faces, animals, environments, your folders) as an overlay anywhere on screen
+Keywords=scribblez;gesture;figure;drawing;reference;croquis;pose;line of action;sketchdaily;timer;
+Exec=@BINDIR@/scribblez-sketch
+Icon=image-x-generic
+Terminal=false
+Categories=Graphics;

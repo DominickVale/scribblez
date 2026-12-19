@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Scribblez
+GenericName=Pen tools settings
+Comment=Pen menu, Super + pen window drag, pen right click, colors
+Keywords=pen;tablet;stylus;drawing;settings;
+Exec=@BINDIR@/scribblez
+Icon=input-tablet
+Terminal=false
+Categories=Graphics;Settings;

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- OpenTabletDriver 0.6.8 (Arch package) and its plugin library are .NET 10 -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>Scribblez</AssemblyName>
+    <RootNamespace>Scribblez</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Provided by the driver at runtime: compile against it, don't copy it next to the plugin -->
+    <PackageReference Include="OpenTabletDriver.Plugin" Version="0.6.8">
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>

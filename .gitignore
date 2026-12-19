@@ -1,0 +1,9 @@
+menu/scribblez-menu
+menu/*.o
+menu/*-client-protocol.h
+menu/wlr-layer-shell.c
+menu/xdg-shell.c
+otd/out/
+otd/obj/
+otd/bin/
+__pycache__/

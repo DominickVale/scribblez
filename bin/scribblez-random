@@ -1,0 +1,1158 @@
+#!/usr/bin/env python3
+"""Scribblez pen pressure randomizer: settings window and CLI.
+
+The randomizing happens in the Scribblez OpenTabletDriver plugin (filter "Scribblez: pen FX"), so it
+works in every app, also Windows apps under Wine with a WinTab bridge. The filter follows these files
+live (inotify), nothing to load or restart:
+  ~/.local/state/scribblez/random-on      exists = randomizer on (also a slice of the pen menu)
+  ~/.config/scribblez/random.json         current settings (+ "preset": the preset they came from)
+  ~/.config/scribblez/presets.json        presets, in order (made from BUILTIN on first use)
+  ~/.config/scribblez/thumbs/*.png        each preset's thumbnail: light / medium / firm examples
+The test strokes in the window run a copy of the filter's Randomizer class: keep both in sync
+(otd/PenFx.cs).
+
+  scribblez-random                   settings window (same as `settings`)
+  scribblez-random on|off|toggle|status
+  scribblez-random presets           list the presets (* = active)
+  scribblez-random preset NAME|next|prev
+  scribblez-random save NAME         current settings as a preset (replaces one of that name)
+  scribblez-random delete NAME
+  scribblez-random set KEY VALUE     e.g. set offset 20, set style fractal, set relative true
+"""
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "scribblez"))
+from scribblez_common import (CONFIG_DIR, STATE_DIR, cssc, ensure_otd_filters, load_settings,  # noqa: E402
+                              rgba, tokens, write_json)
+
+CONFIG = os.path.join(CONFIG_DIR, "random.json")
+PRESETS = os.path.join(CONFIG_DIR, "presets.json")
+THUMBS = os.path.join(CONFIG_DIR, "thumbs")
+ON = os.path.join(STATE_DIR, "random-on")
+
+# key: (default, lo, hi)
+NUMBERS = {
+    "offset": (15, 0, 100), "wavelength": (120, 5, 1000), "roughness": (50, 0, 100), "grain": (30, 0, 100),
+    "bias": (0, -100, 100), "per_stroke": (0, 0, 60), "pulse": (0, 0, 60), "pulse_length": (60, 5, 500),
+    "taper_in": (0, 0, 400), "min": (0, 0, 100), "max": (100, 0, 100),
+}
+BOOLS = {"relative": False}
+CHOICES = {"style": ("smooth", "fractal"), "along": ("distance", "time")}
+# what a preset holds
+SHAPE_KEYS = ["offset", "relative", "style", "wavelength", "roughness", "grain", "bias", "per_stroke",
+              "pulse", "pulse_length", "taper_in", "min", "max", "along"]
+
+# Built-in presets. The three "JL" ones copy the pressure side of three ink brushes
+# (from their brush settings and strokes on canvas):
+#   JL Inkpen       top stroke: thin, tapered, ragged fine edge on gentle lumps
+#   JL InkerSquare  middle: fat, blunt start, nearly even width with a slight wobble
+#   JL FatInk       bottom: Random style Fractal, scale ~10 widths, roughness 71 %, size jitter
+#                   100 % limited to 5-25 of 25 (pinches down to ~20 %, swells to full)
+BUILTIN = [
+    ("Subtle",         {"offset": 6, "style": "smooth", "wavelength": 180, "grain": 10}),
+    ("Natural",        {"offset": 14, "style": "smooth", "wavelength": 120, "grain": 15, "per_stroke": 8}),
+    ("JL Inkpen",      {"offset": 30, "relative": True, "style": "fractal", "wavelength": 110, "roughness": 80,
+                        "grain": 45, "taper_in": 90, "per_stroke": 6}),
+    ("JL InkerSquare", {"offset": 14, "style": "fractal", "wavelength": 110, "roughness": 65, "grain": 15,
+                        "min": 50}),
+    ("JL FatInk",      {"offset": 75, "style": "fractal", "wavelength": 200, "roughness": 71, "grain": 10,
+                        "min": 20}),
+    ("Dry brush",      {"offset": 35, "relative": True, "style": "smooth", "wavelength": 40, "grain": 80,
+                        "bias": -15}),
+    ("Pencil grain",   {"offset": 10, "relative": True, "grain": 100}),
+    ("Slow swell",     {"offset": 22, "style": "smooth", "wavelength": 420, "grain": 0, "per_stroke": 10,
+                        "taper_in": 80}),
+    ("Pulse",          {"offset": 4, "pulse": 25, "pulse_length": 40, "grain": 10}),
+    ("Wild",           {"offset": 45, "style": "fractal", "wavelength": 80, "roughness": 60, "grain": 20,
+                        "per_stroke": 20}),
+]
+
+
+# ---- config and presets ---------------------------------------------------------------------
+
+def defaults():
+    d = {k: v[0] for k, v in NUMBERS.items()}
+    d.update(BOOLS)
+    d.update({k: v[0] for k, v in CHOICES.items()})
+    d["tip_threshold"] = load_settings()["tip_threshold"]
+    return d
+
+
+def shape_of(values):
+    """A full set of shape settings: values on top of the defaults."""
+    d = defaults()
+    return {k: values.get(k, d[k]) for k in SHAPE_KEYS}
+
+
+def load():
+    c = defaults()
+    try:
+        disk = json.load(open(CONFIG))
+        if "grain" not in disk and "smoothness" in disk:     # older name
+            disk["grain"] = 100 - disk["smoothness"]
+        disk.pop("smoothness", None)
+        c.update(disk)
+    except (OSError, ValueError):
+        pass
+    return c
+
+
+def save(c):
+    write_json(CONFIG, {k: v for k, v in c.items() if k != "tip_threshold"})
+
+
+def builtin_presets():
+    return [{"name": n, **shape_of(v)} for n, v in BUILTIN]
+
+
+def load_presets():
+    try:
+        p = json.load(open(PRESETS))
+        if isinstance(p, list):
+            return [{"name": str(x["name"]), **shape_of(x)} for x in p if isinstance(x, dict) and "name" in x]
+    except (OSError, ValueError, KeyError):
+        pass
+    p = builtin_presets()
+    write_json(PRESETS, p)
+    return p
+
+
+def save_presets(p):
+    write_json(PRESETS, p)
+
+
+def preset_matches(c, p):
+    return all(c.get(k) == p.get(k) for k in SHAPE_KEYS)
+
+
+def apply_preset(c, p):
+    c.update(shape_of(p))
+    c["preset"] = p["name"]
+    return c
+
+
+def is_on():
+    return os.path.exists(ON)
+
+
+def set_on(on):
+    if on:
+        os.makedirs(os.path.dirname(ON), exist_ok=True)
+        open(ON, "a").close()
+    elif os.path.exists(ON):
+        os.remove(ON)
+
+
+# ---- Randomizer: copy of the filter's class (PenFx.cs) --------------------------------------
+
+M64 = (1 << 64) - 1
+M32 = (1 << 32) - 1
+
+
+class Randomizer:
+    def __init__(self, seed=0x9E3779B97F4A7C15):
+        self.state = seed & M64 or 1
+        self.seed = 0
+        self.stroke_offset = 0.0
+        self.grain = 0.0
+
+    def rand01(self):
+        s = self.state
+        s ^= s >> 12
+        s ^= (s << 25) & M64
+        s ^= s >> 27
+        self.state = s
+        return (((s * 0x2545F4914F6CDD1D) & M64) >> 11) * (1.0 / 9007199254740992.0)
+
+    def rand_signed(self):
+        return self.rand01() * 2 - 1
+
+    def lattice(self, i):
+        h = (self.seed ^ ((i * 0x27D4EB2D) & M32)) & M32
+        h ^= h >> 15
+        h = (h * 0x85EBCA6B) & M32
+        h ^= h >> 13
+        h = (h * 0xC2B2AE35) & M32
+        h ^= h >> 16
+        return h / M32 * 2 - 1
+
+    def wander(self, x):
+        i = math.floor(x)
+        f = x - i
+        u = f * f * f * (f * (f * 6 - 15) + 10)
+        a = self.lattice(i)
+        return a + (self.lattice(i + 1) - a) * u
+
+    def fbm(self, x, roughness):
+        gain, amp, total, norm = roughness / 100 * 0.85, 1.0, 0.0, 0.0
+        for o in range(5):
+            total += amp * self.wander(x + o * 31.7)
+            norm += amp * amp
+            amp *= gain
+            x *= 2
+        return total / math.sqrt(norm)
+
+    def begin(self):
+        self.rand01()
+        self.seed = int(self.rand01() * M32)
+        self.stroke_offset = self.rand_signed()
+        self.grain = self.rand_signed()
+
+    def shape(self, s, p, t, d, thr):
+        g = s["grain"] / 100
+        self.grain = self.rand_signed()
+        x = t / max(1, s["wavelength"])
+        base = self.fbm(x, s["roughness"]) if s["style"] == "fractal" else self.wander(x)
+        n = (1 - g) * base + g * self.grain
+        n = max(-1, min(1, n / math.sqrt(g * g + (1 - g) * (1 - g))))
+        n = max(-1, min(1, n + s["bias"] / 100))
+        delta = (s["offset"] / 100 * n + s["per_stroke"] / 100 * self.stroke_offset
+                 + s["pulse"] / 100 * math.sin(2 * math.pi * d / max(1, s["pulse_length"])))
+        if s["taper_in"] > 0 and d < s["taper_in"]:
+            r = d / s["taper_in"]
+            p *= r * r * (3 - 2 * r)
+        q = p * (1 + delta) if s["relative"] else p + delta
+        lo = max(s["min"] / 100, thr + 0.002)
+        hi = max(lo, s["max"] / 100)
+        return max(lo, min(q, min(hi, 1)))
+
+
+# ---- thumbnails ------------------------------------------------------------------------------
+# Three example strokes (light, medium, firm pressure) as an alpha mask PNG at 2x, drawn in the
+# theme's text color when shown. Stored when a preset is saved; made on demand for presets without one.
+
+THUMB_W, THUMB_H = 128, 33        # logical px
+THUMB_LEN = 420                   # px of real stroke shown (bumps keep their real size ratio)
+
+
+def thumb_path(name):
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")[:40] or "preset"
+    return os.path.join(THUMBS, f"{slug}-{hashlib.sha1(name.encode()).hexdigest()[:8]}.png")
+
+
+def example_stroke(s, base, row, length, step=4.0, seed=11):
+    """(positions 0..1, pressed, result) of one example stroke, like the test pad's."""
+    rnd = Randomizer(seed * 7919 + row * 104729)
+    rnd.begin()
+    thr = s.get("tip_threshold", 1.0) / 100
+    n = max(2, int(length / step))
+    us, ins, outs = [], [], []
+    for i in range(n + 1):
+        u = i / n
+        d = u * length
+        ramp = min(1, u / 0.08) * min(1, (1 - u) / 0.12)
+        p = max(thr + 0.003, base * (ramp ** 0.7) * (1 + 0.05 * math.sin(u * 7 + row)))
+        t = d * 2 if s.get("along") == "time" else d
+        us.append(u)
+        ins.append(p)
+        outs.append(rnd.shape(s, p, t, d, thr))
+    return us, ins, outs
+
+
+def render_thumb(values, path):
+    import cairo
+    s = defaults()
+    s.update(shape_of(values))
+    k = 2
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, THUMB_W * k, THUMB_H * k)
+    cr = cairo.Context(surf)
+    cr.scale(k, k)
+    cr.set_source_rgba(0, 0, 0, 1)
+    rows = len(PAD_ROWS)
+    lane = THUMB_H / rows
+    scale = (THUMB_W - 6) / THUMB_LEN
+    for row, (_name, base) in enumerate(PAD_ROWS):
+        us, _ins, outs = example_stroke(s, base, row, THUMB_LEN)
+        cy = lane * (row + 0.5)
+        maxw = lane * 0.92
+        top = [(3 + u * THUMB_LEN * scale, cy - maxw * (BRUSH_MIN + (1 - BRUSH_MIN) * q) / 2) for u, q in zip(us, outs)]
+        bot = [(x, 2 * cy - y) for x, y in top]
+        cr.new_path()
+        for pt in top + bot[::-1]:
+            cr.line_to(*pt)
+        cr.close_path()
+        cr.fill()
+    os.makedirs(THUMBS, exist_ok=True)
+    tmp = path + ".tmp"
+    surf.write_to_png(tmp)
+    os.replace(tmp, path)
+    return path
+
+
+def ensure_thumb(p):
+    path = thumb_path(p["name"])
+    if not os.path.exists(path):
+        try:
+            render_thumb(p, path)
+        except Exception as e:      # noqa: BLE001 - a missing thumbnail must not break anything
+            print("scribblez-random: thumbnail:", e, file=sys.stderr)
+    return path
+
+
+def remove_thumb(name):
+    try:
+        os.remove(thumb_path(name))
+    except OSError:
+        pass
+
+
+# ---- CLI ------------------------------------------------------------------------------------
+
+def parse_value(key, text):
+    if key in BOOLS:
+        return text.lower() in ("1", "true", "yes", "on")
+    if key in NUMBERS:
+        lo, hi = NUMBERS[key][1:3]
+        return max(lo, min(hi, float(text)))
+    if key in CHOICES:
+        if text not in CHOICES[key]:
+            raise ValueError(f"{key} is one of {', '.join(CHOICES[key])}")
+        return text
+    raise KeyError(key)
+
+
+def cli(args):
+    cmd = args[0]
+    if cmd in ("on", "off", "toggle"):
+        set_on(cmd == "on" or (cmd == "toggle" and not is_on()))
+        print("on" if is_on() else "off")
+    elif cmd == "status":
+        print("on" if is_on() else "off")
+        print(json.dumps(load(), indent=2))
+    elif cmd == "presets":
+        c = load()
+        for p in load_presets():
+            mark = "*" if c.get("preset") == p["name"] and preset_matches(c, p) else " "
+            print(mark, p["name"])
+    elif cmd == "preset" and len(args) == 2:
+        presets, c = load_presets(), load()
+        names = [p["name"] for p in presets]
+        name = args[1]
+        if name in ("next", "prev") and names:
+            i = names.index(c["preset"]) if c.get("preset") in names else -1
+            name = names[(i + (1 if name == "next" else -1)) % len(names)]
+        match = next((p for p in presets if p["name"].lower() == name.lower()), None)
+        if not match:
+            sys.exit(f"scribblez-random: no preset {name!r} (scribblez-random presets)")
+        save(apply_preset(c, match))
+        print(match["name"])
+    elif cmd == "save" and len(args) == 2:
+        presets, c = load_presets(), load()
+        new = {"name": args[1], **shape_of(c)}
+        i = next((i for i, p in enumerate(presets) if p["name"] == args[1]), None)
+        if i is None:
+            presets.append(new)
+        else:
+            presets[i] = new
+        save_presets(presets)
+        render_thumb(new, thumb_path(args[1]))
+        c["preset"] = args[1]
+        save(c)
+    elif cmd == "delete" and len(args) == 2:
+        presets = load_presets()
+        save_presets([p for p in presets if p["name"] != args[1]])
+        remove_thumb(args[1])
+    elif cmd == "set" and len(args) == 3:
+        c = load()
+        try:
+            c[args[1]] = parse_value(args[1], args[2])
+        except (KeyError, ValueError) as e:
+            sys.exit(f"scribblez-random: bad setting {e}")
+        save(c)
+    else:
+        sys.exit(__doc__[__doc__.index("  scribblez-random "):])
+
+
+# ---- settings window ------------------------------------------------------------------------
+
+# rows of the settings: key, label, unit, help.  unit "±%" shows ±n %, "lean" shows lighter / heavier
+SECTIONS = [
+    ("How much", "The size of the random change.", [
+        ("offset", "Amount", "±%", "How far the pressure may move up and down from what you press"),
+        ("relative", "Scale with pressure", None,
+         "On: the change is a share of your pressure, so light strokes stay light. "
+         "Off: the same change at every pressure, so light strokes vary the most"),
+    ]),
+    ("Character", "What the change looks like along a stroke.", [
+        ("style", "Style", None, "Smooth: soft swells. Fractal: swells with smaller bumps on top "
+                                 "(like a brush's Random style Fractal)"),
+        ("wavelength", "Bump size", "px", "Distance from one swell to the next, in screen pixels"),
+        ("roughness", "Roughness", "%", "Fractal only: how strong the smaller bumps on the swells are"),
+        ("grain", "Grain", "%", "Share of the change that is new at every pen report: ragged, "
+                                "dry-brush edges. 0 = only smooth swells"),
+        ("bias", "Lean", "lean", "Moves the middle of the range: lighter or heavier than you press"),
+    ]),
+    ("Variation", "Changes per stroke and along it.", [
+        ("per_stroke", "Per stroke", "±%", "One random offset for the whole stroke, so strokes differ"),
+        ("pulse", "Pulse", "±%", "A regular wave along the stroke"),
+        ("pulse_length", "Pulse length", "px", "Length of one pulse wave"),
+        ("taper_in", "Taper in", "px", "Pressure fades in over the start of every stroke"),
+    ]),
+    ("Limits", "Keeps the result inside a range.", [
+        ("min", "Floor", "%", "The result never goes below this (stops pinches from vanishing)"),
+        ("max", "Ceiling", "%", "The result never goes above this"),
+    ]),
+    ("Advanced", None, [
+        ("along", "Swells follow", None, "Stroke length (same swell size at any speed) or time"),
+    ]),
+]
+CHOICE_LABELS = {"smooth": "Smooth", "fractal": "Fractal", "distance": "Stroke length", "time": "Time"}
+PAD_ROWS = (("light", 0.35), ("medium", 0.6), ("firm", 0.9))
+BRUSH = 20            # test strokes: brush size in px at full pressure
+BRUSH_MIN = 0.13      # ... and at zero pressure (like Size Min 13 %)
+SAMPLE_PX = 4         # pen reports are ~4 px apart at a normal drawing speed
+
+
+PEN_DEVICE = "OpenTabletDriver Virtual Artist Tablet"
+EV_KEY, EV_ABS, EV_SYN, BTN_TOUCH, ABS_PRESSURE = 1, 3, 0, 0x14a, 24
+EVENT = struct.Struct("llHHi")
+
+
+def open_pen():
+    """(fd, max pressure) of OTD's virtual tablet: the pen as apps get it, after every filter."""
+    for name_file in sorted(os.listdir("/sys/class/input")):
+        if not name_file.startswith("event"):
+            continue
+        try:
+            if open(f"/sys/class/input/{name_file}/device/name").read().strip() != PEN_DEVICE:
+                continue
+            fd = os.open(f"/dev/input/{name_file}", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            buf = bytearray(24)
+            fcntl.ioctl(fd, 0x80184540 + ABS_PRESSURE, buf)     # EVIOCGABS(ABS_PRESSURE)
+            return fd, struct.unpack("6i", buf)[2] or 1
+        except OSError:
+            continue
+    return None
+
+
+def hypr(req):
+    path = f"{os.environ.get('XDG_RUNTIME_DIR')}/hypr/{os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')}/.socket.sock"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as so:
+            so.connect(path)
+            so.sendall(req.encode())
+            data = b""
+            while chunk := so.recv(65536):
+                data += chunk
+        return json.loads(data)
+    except (OSError, ValueError):
+        return None
+
+
+def gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import GLib, Gdk, Gtk
+
+    def width(q):
+        return BRUSH * (BRUSH_MIN + (1 - BRUSH_MIN) * q)
+
+    class Pad(Gtk.DrawingArea):
+        """Test strokes at 1:1 screen scale (light, medium, firm pressure), and room to draw with the
+        pen: those strokes get the pressure apps get, the randomizer included while it's on."""
+
+        def __init__(self, app):
+            super().__init__()
+            self.app = app
+            self.seed = 7
+            self.ink = []          # pen strokes: [(x, y, pressure)]
+            self.cur = None
+            self.graph = None      # (inputs, outputs) of the last stroke for the graph
+            self.set_size_request(-1, 126)
+            self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                            | Gdk.EventMask.BUTTON_MOTION_MASK)
+            self.connect("draw", self.on_draw)
+            # Mouse through GTK (fixed pressure). The pen is read from OTD's virtual tablet instead
+            # (GTK didn't get this window's pen events): its pressure is exactly what apps get, and
+            # the position is Hyprland's cursor (it follows the pen).
+            self.connect("button-press-event", self.on_press)
+            self.connect("motion-notify-event", self.on_motion)
+            self.connect("button-release-event", self.on_release)
+            self.pen = open_pen()
+            self.touch, self.pen_p, self.origin = False, 0.0, None
+            if self.pen:
+                GLib.io_add_watch(self.pen[0], GLib.IO_IN, self.on_pen)
+
+        @staticmethod
+        def is_pen(ev):
+            dev = ev.get_source_device()
+            return dev is not None and dev.get_source() in (Gdk.InputSource.PEN, Gdk.InputSource.ERASER)
+
+        def start(self, x, y, p):
+            self.cur = [(x, y, p)]
+            self.ink.append(self.cur)
+            del self.ink[:-40]
+            self.queue_draw()
+
+        def add(self, x, y, p):
+            if self.cur is not None:
+                self.cur.append((x, y, p))
+                self.queue_draw()
+
+        def end(self):
+            if self.cur and len(self.cur) > 1:
+                self.app.graph.show_pen([p for _x, _y, p in self.cur])
+            elif self.cur:
+                self.ink.remove(self.cur)
+            self.cur = None
+
+        def on_press(self, _w, ev):
+            if ev.button != 1 or self.is_pen(ev):
+                return False
+            self.start(ev.x, ev.y, 0.6)
+            return True
+
+        def on_motion(self, _w, ev):
+            if not self.is_pen(ev) and not self.touch:
+                self.add(ev.x, ev.y, 0.6)
+            return True
+
+        def on_release(self, _w, ev):
+            if not self.is_pen(ev) and not self.touch:
+                self.end()
+            return True
+
+        def pad_origin(self):
+            """Global position of the pad's top-left corner, from Hyprland's window list."""
+            me = next((c for c in hypr("j/clients") or [] if c.get("pid") == os.getpid()), None)
+            if not me:
+                return None
+            ox, oy = self.translate_coordinates(self.get_toplevel(), 0, 0)
+            return me["at"][0] + ox, me["at"][1] + oy
+
+        def on_pen(self, fd, _cond):
+            try:
+                data = os.read(fd, EVENT.size * 64)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                _s, _u, typ, code, value = EVENT.unpack_from(data, i)
+                if typ == EV_ABS and code == ABS_PRESSURE:
+                    self.pen_p = value / self.pen[1]
+                elif typ == EV_KEY and code == BTN_TOUCH:
+                    if value and not self.touch:
+                        self.touch, self.origin = True, None
+                    elif not value and self.touch:
+                        self.touch = False
+                        self.end()
+                elif typ == EV_SYN and self.touch:
+                    self.pen_sample()
+            return True
+
+        def pen_sample(self):
+            if not self.get_mapped():
+                return
+            if self.origin is None:
+                self.origin = self.pad_origin()
+                if self.origin is None:
+                    return
+            pos = hypr("j/cursorpos")
+            if not pos:
+                return
+            x, y = pos["x"] - self.origin[0], pos["y"] - self.origin[1]
+            inside = 0 <= x < self.get_allocated_width() and 0 <= y < self.get_allocated_height()
+            if self.cur is None:
+                if inside:
+                    self.start(x, y, self.pen_p)
+            else:
+                self.add(x, y, self.pen_p)
+
+        def simulate(self, s, base, row):
+            """One test stroke: positions and (input, output) pressures every SAMPLE_PX."""
+            w = self.get_allocated_width()
+            h = self.get_allocated_height()
+            rnd = Randomizer(self.seed * 7919 + row * 104729)
+            rnd.begin()
+            x0, x1 = 18, w - 18
+            cy = h * (row + 0.5) / len(PAD_ROWS)
+            n = max(2, int((x1 - x0) / SAMPLE_PX))
+            pts, ins, outs, d = [], [], [], 0.0
+            thr = s.get("tip_threshold", 1.0) / 100
+            on = is_on()
+            for i in range(n + 1):
+                u = i / n
+                x = x0 + (x1 - x0) * u
+                y = cy + math.sin(u * math.pi * 1.6 + row) * 6
+                if pts:
+                    d += math.hypot(x - pts[-1][0], y - pts[-1][1])
+                # pen pressure: quick ramp up, a hand's slight drift, lift at the end
+                ramp = min(1, u / 0.08) * min(1, (1 - u) / 0.12)
+                p = max(thr + 0.003, base * (ramp ** 0.7) * (1 + 0.05 * math.sin(u * 7 + row)))
+                t = d * 2 if s.get("along") == "time" else d     # time: pen at 0.5 px/ms
+                q = rnd.shape(s, p, t, d, thr)
+                pts.append((x, y))
+                ins.append(p)
+                outs.append(q)
+            return pts, ins, outs
+
+        @staticmethod
+        def ribbon(cr, pts, ws):
+            """Stroke as an outline of stamped widths (like a brush's spacing)."""
+            n = len(pts)
+            left, right = [], []
+            for i, (x, y) in enumerate(pts):
+                xa, ya = pts[max(0, i - 1)]
+                xb, yb = pts[min(n - 1, i + 1)]
+                dx, dy = xb - xa, yb - ya
+                ln = math.hypot(dx, dy) or 1
+                nx, ny = -dy / ln, dx / ln
+                r = ws[i] / 2
+                left.append((x + nx * r, y + ny * r))
+                right.append((x - nx * r, y - ny * r))
+            cr.new_path()
+            for pt in left + right[::-1]:
+                cr.line_to(*pt)
+            cr.close_path()
+            cr.fill()
+            for (x, y), wd in ((pts[0], ws[0]), (pts[-1], ws[-1])):   # round ends
+                cr.arc(x, y, wd / 2, 0, 2 * math.pi)
+                cr.fill()
+
+        def on_draw(self, _w, cr):
+            c = self.app.colors
+            w, h = self.get_allocated_width(), self.get_allocated_height()
+            rounded(cr, 0, 0, w, h, 6)
+            cr.set_source_rgba(*rgba(c.get("bg-field", "#1f1f1f")))
+            cr.fill()
+            s = self.app.cfg
+            self.sims = []
+            for row, (name, base) in enumerate(PAD_ROWS):
+                pts, ins, outs = self.simulate(s, base, row)
+                self.sims.append((ins, outs))
+                cr.set_source_rgba(*rgba(c.get("fg", "#e8e8e8"), 0.9))
+                self.ribbon(cr, pts, [width(q) for q in outs])
+                cr.set_source_rgba(*rgba(c.get("muted", "#8c8c8c")))
+                cr.select_font_face("SF Pro Text")
+                cr.set_font_size(7)
+                cr.move_to(20, h * (row + 0.5) / len(PAD_ROWS) - BRUSH / 2 - 4)
+                cr.show_text(name)
+            cr.set_source_rgba(*rgba(c.get("accent", "#daa520")))
+            for stroke in self.ink:
+                if len(stroke) > 1:
+                    self.ribbon(cr, [(x, y) for x, y, _p in stroke], [width(p) for _x, _y, p in stroke])
+
+    class Graph(Gtk.DrawingArea):
+        """Pressure over the stroke: grey = what the hand presses, gold = what apps get."""
+
+        def __init__(self, app):
+            super().__init__()
+            self.app = app
+            self.pen = None
+            self.set_size_request(-1, 52)
+            self.connect("draw", self.on_draw)
+
+        def show_pen(self, ps):
+            self.pen = ps
+            self.queue_draw()
+
+        def on_draw(self, _w, cr):
+            c = self.app.colors
+            w, h = self.get_allocated_width(), self.get_allocated_height()
+            rounded(cr, 0, 0, w, h, 6)
+            cr.set_source_rgba(*rgba(c.get("bg-field", "#1f1f1f")))
+            cr.fill()
+            top, bot = 16, h - 4
+
+            def line(vals, color, lw):
+                if len(vals) < 2:
+                    return
+                cr.new_path()
+                for i, v in enumerate(vals):
+                    cr.line_to(10 + (w - 20) * i / (len(vals) - 1), bot - (bot - top) * v)
+                cr.set_source_rgba(*color)
+                cr.set_line_width(lw)
+                cr.stroke()
+
+            cr.set_source_rgba(*rgba(c.get("muted", "#8c8c8c")))
+            cr.select_font_face("SF Pro Text")
+            cr.set_font_size(9)
+            if self.pen:
+                line(self.pen, rgba(c.get("accent", "#daa520")), 1.5)
+                cr.set_source_rgba(*rgba(c.get("muted", "#8c8c8c")))
+                cr.move_to(8, 10)
+                cr.show_text("your last stroke: pressure apps got")
+            elif getattr(self.app.pad, "sims", None):
+                ins, outs = self.app.pad.sims[1]
+                line(ins, rgba(c.get("muted", "#8c8c8c"), 0.8), 1)
+                line(outs, rgba(c.get("accent", "#daa520")), 1.5)
+                cr.set_source_rgba(*rgba(c.get("muted", "#8c8c8c")))
+                cr.move_to(12, 14)
+                cr.show_text("medium stroke: grey = pressed, gold = after the randomizer")
+
+    def rounded(cr, x, y, w, h, r):
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    class App:
+        def __init__(self):
+            self.colors = tokens()
+            self.cfg = load()
+            self.presets = load_presets()
+            self.timer = None
+            self.loading = False
+            self.widgets = {}
+            self.chips = {}
+            ensure_otd_filters()
+
+            GLib.set_prgname("scribblez-random")
+            win = self.win = Gtk.Window(title="Pen randomizer")
+            win.set_default_size(340, 580)
+            win.connect("destroy", Gtk.main_quit)
+            win.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and win.destroy())
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            outer.set_border_width(8)
+
+            head = Gtk.Box(spacing=8)
+            title = Gtk.Label(label="Randomize pen pressure", xalign=0)
+            title.get_style_context().add_class("title")
+            head.pack_start(title, True, True, 0)
+            self.enable = Gtk.Switch(active=is_on(), valign=Gtk.Align.CENTER)
+            self.enable.set_tooltip_text("Randomizer on / off (also in the Super + pen menu)")
+            self.enable.connect("notify::active", lambda sw, _p: self.on_enable(sw.get_active()))
+            head.pack_end(self.enable, False, False, 0)
+            outer.pack_start(head, False, False, 0)
+
+            # presets: name on the left, thumbnail (light / medium / firm examples) on the right
+            self.thumb_cache = {}
+            self.plist = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, activate_on_single_click=True)
+            self.plist.connect("row-activated", lambda _l, row: self.use_preset(row.preset))
+            self.plist.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+            self.plist.connect("button-press-event", self.list_click)
+            pscroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            pscroll.set_overlay_scrolling(False)
+            pscroll.set_min_content_height(4 * (THUMB_H + 8) + 6)
+            pscroll.get_style_context().add_class("presets")
+            pscroll.add(self.plist)
+            outer.pack_start(pscroll, False, False, 0)
+            prow = Gtk.Box(spacing=4)
+            add = Gtk.Button(label="+ Save as preset")
+            add.set_can_focus(False)
+            add.set_tooltip_text("Save the current settings and their thumbnail as a preset")
+            add.connect("clicked", lambda w: self.ask_name(w, "Save the current settings as", "", self.save_as))
+            prow.pack_start(add, False, False, 0)
+            more = Gtk.MenuButton(label="\u22ef")
+            more.set_can_focus(False)
+            menu = Gtk.Menu()
+            item = Gtk.MenuItem(label="Add back the built-in presets")
+            item.connect("activate", lambda *_: self.restore_builtins())
+            menu.append(item)
+            menu.show_all()
+            more.set_popup(menu)
+            prow.pack_start(more, False, False, 0)
+            phint = Gtk.Label(label="right-click a preset: save over, rename, delete", xalign=1)
+            phint.get_style_context().add_class("hint")
+            prow.pack_end(phint, True, True, 0)
+            outer.pack_start(prow, False, False, 0)
+            self.build_chips()
+
+            self.pad = Pad(self)
+            outer.pack_start(self.pad, False, False, 0)
+            self.graph = Graph(self)
+            outer.pack_start(self.graph, False, False, 0)
+
+            tools = Gtk.Box(spacing=6)
+            hint = Gtk.Label(label="Draw here with the pen: you see what apps get", xalign=0)
+            hint.get_style_context().add_class("hint")
+            tools.pack_start(hint, True, True, 0)
+            for label, tip, fn in (("Clear", "Remove your pen strokes", self.clear),
+                                   ("New strokes", "Roll new random test strokes", self.reroll)):
+                b = Gtk.Button(label=label)
+                b.set_tooltip_text(tip)
+                b.set_can_focus(False)
+                b.connect("clicked", lambda *_a, f=fn: f())
+                tools.pack_end(b, False, False, 0)
+            outer.pack_start(tools, False, False, 0)
+
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            scroll.set_overlay_scrolling(False)   # an overlay scrollbar covered the values
+            scroll.add(self.build_settings())
+            outer.pack_start(scroll, True, True, 0)
+
+            win.add(outer)
+            self.refresh_values()
+            self.style()
+            GLib.timeout_add_seconds(2, self.follow)
+            win.show_all()
+
+        # ---- presets ----
+
+        def build_chips(self):
+            for ch in self.plist.get_children():
+                self.plist.remove(ch)
+            self.rows = {}
+            for p in self.presets:
+                row = Gtk.ListBoxRow()
+                row.preset = p["name"]
+                box = Gtk.Box(spacing=8)
+                box.set_border_width(3)
+                label = Gtk.Label(label=p["name"], xalign=0)
+                label.set_ellipsize(3)   # end
+                box.pack_start(label, True, True, 0)
+                thumb = Gtk.DrawingArea()
+                thumb.set_size_request(THUMB_W, THUMB_H)
+                thumb.connect("draw", self.draw_thumb, ensure_thumb(p))
+                box.pack_end(thumb, False, False, 0)
+                row.add(box)
+                row.set_tooltip_text("Click: use it. Right-click: save over it, rename, delete")
+                self.rows[p["name"]] = (row, label)
+                self.plist.add(row)
+            self.plist.show_all()
+            self.mark_chips()
+
+        def draw_thumb(self, widget, cr, path):
+            import cairo
+            img = self.thumb_cache.get(path)
+            if img is None:
+                try:
+                    img = cairo.ImageSurface.create_from_png(path)
+                except Exception:   # noqa: BLE001
+                    return
+                self.thumb_cache[path] = img
+            cr.scale(widget.get_allocated_width() / img.get_width(), widget.get_allocated_height() / img.get_height())
+            cr.set_source_rgba(*rgba(self.colors.get("fg", "#e8e8e8"), 0.88))
+            cr.mask_surface(img, 0, 0)
+
+        def list_click(self, _w, ev):
+            if ev.button != 3:
+                return False
+            row = self.plist.get_row_at_y(int(ev.y))
+            if row is not None:
+                self.chip_menu(row, ev, row.preset)
+            return True
+
+        def mark_chips(self):
+            active = self.cfg.get("preset")
+            p = next((p for p in self.presets if p["name"] == active), None)
+            same = p is not None and preset_matches(self.cfg, p)
+            for name, (row, label) in self.rows.items():
+                ctx = row.get_style_context()
+                for cls in ("active", "modified"):
+                    ctx.remove_class(cls)
+                if name == active:
+                    ctx.add_class("active" if same else "modified")
+                    label.set_text(name if same else name + "  (changed)")
+                else:
+                    label.set_text(name)
+
+        def use_preset(self, name):
+            p = next((p for p in self.presets if p["name"] == name), None)
+            if not p:
+                return
+            apply_preset(self.cfg, p)
+            self.sync_widgets()
+            self.write()
+            self.mark_chips()
+            self.redraw()
+
+        def save_as(self, name):
+            name = name.strip()
+            if not name:
+                return
+            new = {"name": name, **shape_of(self.cfg)}
+            i = next((i for i, p in enumerate(self.presets) if p["name"] == name), None)
+            if i is None:
+                self.presets.append(new)
+            else:
+                self.presets[i] = new
+            save_presets(self.presets)
+            path = thumb_path(name)
+            try:
+                render_thumb(new, path)
+            except Exception as e:      # noqa: BLE001
+                print("scribblez-random: thumbnail:", e, file=sys.stderr)
+            self.thumb_cache.pop(path, None)
+            self.cfg["preset"] = name
+            self.write()
+            self.build_chips()
+
+        def chip_menu(self, widget, ev, name):
+            if ev.button != 3:
+                return False
+            menu = Gtk.Menu()
+            for label, fn in (("Save current settings over it", lambda: self.save_as(name)),
+                              ("Rename…", lambda: self.ask_name(widget, "Rename to", name,
+                                                                     lambda new: self.rename(name, new))),
+                              ("Delete", lambda: self.delete(name))):
+                it = Gtk.MenuItem(label=label)
+                it.connect("activate", lambda *_a, f=fn: f())
+                menu.append(it)
+            menu.show_all()
+            menu.attach_to_widget(widget)
+            menu.popup_at_pointer(ev)
+            return True
+
+        def rename(self, old, new):
+            new = new.strip()
+            if not new or any(p["name"] == new for p in self.presets):
+                return
+            for p in self.presets:
+                if p["name"] == old:
+                    p["name"] = new
+            save_presets(self.presets)
+            try:
+                os.replace(thumb_path(old), thumb_path(new))
+            except OSError:
+                pass
+            if self.cfg.get("preset") == old:
+                self.cfg["preset"] = new
+                self.write()
+            self.build_chips()
+
+        def delete(self, name):
+            self.presets = [p for p in self.presets if p["name"] != name]
+            save_presets(self.presets)
+            remove_thumb(name)
+            self.build_chips()
+
+        def restore_builtins(self):
+            have = {p["name"] for p in self.presets}
+            self.presets += [p for p in builtin_presets() if p["name"] not in have]
+            save_presets(self.presets)
+            self.build_chips()
+
+        def ask_name(self, widget, prompt, initial, done):
+            pop = Gtk.Popover(relative_to=widget)
+            box = Gtk.Box(spacing=6)
+            box.set_border_width(8)
+            box.pack_start(Gtk.Label(label=prompt), False, False, 0)
+            entry = Gtk.Entry(text=initial, width_chars=16)
+            entry.set_placeholder_text("name")
+            box.pack_start(entry, True, True, 0)
+            ok = Gtk.Button(label="Save")
+
+            def finish(*_a):
+                pop.popdown()
+                done(entry.get_text())
+            ok.connect("clicked", finish)
+            entry.connect("activate", finish)
+            box.pack_start(ok, False, False, 0)
+            pop.add(box)
+            pop.show_all()
+            entry.grab_focus()
+
+        # ---- settings ----
+
+        def build_settings(self):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            for title, sub, rows in SECTIONS:
+                head = Gtk.Label(label=title, xalign=0)
+                head.get_style_context().add_class("section")
+                box.pack_start(head, False, False, 0)
+                if sub:
+                    s = Gtk.Label(label=sub, xalign=0)
+                    s.get_style_context().add_class("hint")
+                    box.pack_start(s, False, False, 0)
+                grid = Gtk.Grid(column_spacing=6, row_spacing=0)
+                grid.set_margin_bottom(3)
+                grid.set_margin_end(6)
+                for r, (key, label, unit, tip) in enumerate(rows):
+                    lab = Gtk.Label(label=label, xalign=0, width_chars=14)
+                    lab.set_tooltip_text(tip)
+                    grid.attach(lab, 0, r, 1, 1)
+                    if key in NUMBERS:
+                        _d, lo, hi = NUMBERS[key]
+                        adj = Gtk.Adjustment(value=self.cfg[key], lower=lo, upper=hi, step_increment=1,
+                                             page_increment=5)
+                        sc = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj, digits=0,
+                                       hexpand=True)
+                        sc.set_draw_value(False)
+                        sc.set_tooltip_text(tip)
+                        if key == "bias":
+                            sc.add_mark(0, Gtk.PositionType.BOTTOM, None)
+                        val = Gtk.Label(xalign=1, width_chars=10)
+                        val.get_style_context().add_class("value")
+                        adj.connect("value-changed", lambda a, k=key: self.on_number(k, a.get_value()))
+                        self.widgets[key] = (adj, val, unit, lab, sc)
+                        grid.attach(sc, 1, r, 1, 1)
+                        grid.attach(val, 2, r, 1, 1)
+                    elif key in BOOLS:
+                        sw = Gtk.Switch(active=bool(self.cfg[key]), halign=Gtk.Align.START,
+                                        valign=Gtk.Align.CENTER)
+                        sw.set_tooltip_text(tip)
+                        sw.connect("notify::active", lambda w, _p, k=key: self.on_value(k, w.get_active()))
+                        self.widgets[key] = sw
+                        grid.attach(sw, 1, r, 1, 1)
+                    else:
+                        cb = Gtk.ComboBoxText(halign=Gtk.Align.START)
+                        for opt in CHOICES[key]:
+                            cb.append(opt, CHOICE_LABELS[opt])
+                        cb.set_active_id(self.cfg.get(key, CHOICES[key][0]))
+                        cb.set_tooltip_text(tip)
+                        cb.connect("changed", lambda w, k=key: self.on_value(k, w.get_active_id()))
+                        self.widgets[key] = cb
+                        grid.attach(cb, 1, r, 1, 1)
+                box.pack_start(grid, False, False, 0)
+            return box
+
+        def style(self):
+            c = self.colors
+            g = lambda k, d: c.get(k, d)[:7]
+            css = Gtk.CssProvider()
+            css.load_from_data(f"""
+                window {{ background: {g('bg-opaque', '#141414')}; }}
+                label {{ color: {g('fg', '#e8e8e8')}; font: 7.5pt "SF Pro Text"; }}
+                label.title {{ font: 8.5pt "SF Pro Text"; font-weight: 600; }}
+                label.section {{ color: {g('accent', '#daa520')}; font-weight: 600; margin-top: 3px; }}
+                label.hint {{ color: {g('muted', '#8c8c8c')}; font: 7pt "SF Pro Text"; }}
+                label.value {{ font: 7pt "SF Mono"; }}
+                label:disabled {{ color: {g('muted', '#8c8c8c')}; }}
+                button {{ background: {g('bg-field', '#1f1f1f')}; color: {g('fg', '#e8e8e8')};
+                          border: 1px solid {g('field-border', '#ffffff14')}; border-radius: 6px;
+                          box-shadow: none; padding: 1px 6px; min-height: 0; background-image: none;
+                          font: 7.5pt "SF Pro Text"; }}
+                button:hover {{ border-color: {g('accent', '#daa520')}; }}
+                scrolledwindow.presets {{ border: 1px solid {g('field-border', '#ffffff14')}; border-radius: 6px; }}
+                list {{ background: transparent; }}
+                list row {{ border-radius: 6px; margin: 1px 2px; padding: 0 4px; }}
+                list row:hover {{ background: {g('bg-field', '#1f1f1f')}; }}
+                list row.active {{ background: {cssc(c.get('selected-bg', '#daa52033'))}; }}
+                list row.active label {{ color: {g('accent', '#daa520')}; }}
+                list row.modified {{ background: {g('bg-field', '#1f1f1f')}; box-shadow: inset 0 0 0 1px {cssc(c.get('border-color', '#daa520aa'))}; }}
+                scale trough {{ background: {g('bg-field', '#1f1f1f')}; border: none; min-height: 3px; border-radius: 2px; }}
+                scale highlight {{ background: {g('accent', '#daa520')}; border: none; border-radius: 2px; }}
+                scale:disabled highlight {{ background: {g('muted', '#8c8c8c')}; }}
+                scale {{ padding: 3px 0; min-height: 0; }}
+                scale slider, scale slider:hover, scale slider:active, scale slider:focus {{
+                    background: {g('fg', '#e8e8e8')}; background-image: none; border: none; box-shadow: none;
+                    outline: none; min-width: 9px; min-height: 9px; margin: -3px 0; padding: 0;
+                    border-radius: 5px; transition: none; -gtk-icon-shadow: none; }}
+                scale slider:active {{ background: {g('accent', '#daa520')}; }}
+                scrollbar {{ background: transparent; border: none; }}
+                scrollbar slider {{ background: {g('field-border', '#ffffff14')}; min-width: 4px; border-radius: 2px;
+                                    border: none; }}
+                scrollbar slider:hover {{ background: {g('muted', '#8c8c8c')}; }}
+                switch {{ background: {g('bg-field', '#1f1f1f')}; border: 1px solid {g('field-border', '#ffffff14')};
+                          border-radius: 9px; min-height: 14px; min-width: 30px; font-size: 0; }}
+                switch:checked {{ background: {g('accent', '#daa520')}; }}
+                switch slider {{ background: {g('fg', '#e8e8e8')}; border: none; border-radius: 7px; box-shadow: none;
+                                 min-width: 14px; min-height: 14px; margin: 0; }}
+                combobox button {{ padding: 0 6px; }}
+                combobox arrow {{ min-width: 10px; min-height: 10px; }}
+                menuitem, menu {{ font: 7.5pt "SF Pro Text"; }}
+                popover {{ background: {g('bg-opaque', '#141414')}; border: 1px solid {g('border-color', '#daa520')}; }}
+                entry {{ background: {g('bg-field', '#1f1f1f')}; color: {g('fg', '#e8e8e8')};
+                         border: 1px solid {g('field-border', '#ffffff14')}; border-radius: 6px; font: 7.5pt "SF Pro Text"; min-height: 0; padding: 2px 6px; }}
+            """.encode())
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css,
+                                                     Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        def refresh_values(self):
+            for key, w in self.widgets.items():
+                if key not in NUMBERS:
+                    continue
+                adj, val, unit, lab, sc = w
+                v = round(adj.get_value())
+                if unit == "±%":
+                    val.set_text(f"±{v} %")
+                elif unit == "lean":
+                    val.set_text("centred" if v == 0 else f"{'lighter' if v < 0 else 'heavier'} {abs(v)}")
+                else:
+                    val.set_text(f"{v} {unit}")
+            # roughness only means something for fractal; pulse length only with a pulse
+            fractal = self.cfg.get("style") == "fractal"
+            for key, on in (("roughness", fractal), ("pulse_length", self.cfg.get("pulse", 0) > 0)):
+                for wd in self.widgets[key][3:]:
+                    wd.set_sensitive(on)
+
+        def follow(self):
+            """Day/night colors, and changes made elsewhere (menu toggle, CLI)."""
+            new = tokens()
+            if new and new != self.colors:
+                self.colors = new
+                self.style()
+            if self.enable.get_active() != is_on():
+                self.enable.set_active(is_on())
+            disk = load()
+            if disk != self.cfg and not self.timer:
+                self.cfg = disk
+                self.sync_widgets()
+                self.mark_chips()
+            self.redraw()
+            return True
+
+        def sync_widgets(self):
+            self.loading = True
+            for key, w in self.widgets.items():
+                if key in NUMBERS:
+                    w[0].set_value(self.cfg[key])
+                elif key in BOOLS:
+                    w.set_active(bool(self.cfg[key]))
+                else:
+                    w.set_active_id(self.cfg.get(key, CHOICES[key][0]))
+            self.loading = False
+            self.refresh_values()
+
+        def redraw(self):
+            self.pad.queue_draw()
+            self.graph.queue_draw()
+
+        def on_enable(self, on):
+            if on != is_on():
+                set_on(on)
+            self.redraw()
+
+        def on_number(self, key, v):
+            self.on_value(key, round(v))
+
+        def on_value(self, key, v):
+            if self.loading:
+                return
+            self.cfg[key] = v
+            self.refresh_values()
+            self.mark_chips()
+            self.graph.pen = None
+            self.redraw()
+            if self.timer:
+                GLib.source_remove(self.timer)
+            self.timer = GLib.timeout_add(120, self.timer_write)
+
+        def timer_write(self):
+            self.timer = None
+            return self.write()
+
+        def write(self):
+            if self.timer:
+                GLib.source_remove(self.timer)
+            self.timer = None
+            try:
+                save(self.cfg)
+            except OSError as e:
+                print("scribblez-random:", e, file=sys.stderr)
+            return False
+
+        def clear(self):
+            self.pad.ink.clear()
+            self.graph.pen = None
+            self.redraw()
+
+        def reroll(self):
+            self.pad.seed += 1
+            self.graph.pen = None
+            self.redraw()
+
+    App()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] not in ("settings", "gui"):
+        cli(sys.argv[1:])
+    else:
+        gui()

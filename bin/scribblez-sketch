@@ -1,0 +1,1290 @@
+#!/usr/bin/env python3
+"""Scribblez sketch: a gesture drawing reference overlay (like Line of Action / SketchDaily, as an
+always-on-top layer you can put anywhere on any screen).
+
+usage: scribblez-sketch              start it, or close it when it is already open
+       scribblez-sketch toggle|quit
+       scribblez-sketch next|prev|pause
+       scribblez-sketch toolbar       show the toolbar until the pointer leaves (for screenshots)
+
+Images come live from the web APIs and are kept in memory only (the current one, one prefetched
+and a short history for "previous"); nothing is written to disk. Sources:
+  Line of Action  POST https://line-of-action.com/api/request-images (100 random images per call,
+                  filtered by tool / category; nude images are used only when tagged adult)
+  SketchDaily     POST https://api-test.sketchdaily.net/ReferenceSite/<Type>/Next (one random
+                  image that is not in the posted list of ids already shown this session)
+  Your folders    any folder, recursively; each one is its own category
+Both web APIs are undocumented (read from the sites' JS, 2026-12-14): if one breaks, look there.
+
+On the image: drag = move (to any screen), the corner handle facing the screen's middle = resize,
+hover = toolbar: previous, pause, next, timer (none, fixed times, class mode), images (categories,
+"All", gender for figures, folders, sources), flip, greyscale, click-through, more (opacity,
+photographer page, reset, close). In click-through mode only the small eye button takes clicks.
+Settings: ~/.config/scribblez/sketch.json. Colors: the "colors" setting of
+~/.config/scribblez/settings.json (followed live).
+No polling: the only timer is the countdown (a few redraws a second of the progress line, none
+when paused or without a timer).
+"""
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "scribblez"))
+from scribblez_common import CONFIG_DIR, hypr_request, tokens, watched_paths  # noqa: E402
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("GLibUnix", "2.0")
+gi.require_version("PangoCairo", "1.0")
+import cairo  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GLibUnix, Gtk, GtkLayerShell, Pango, PangoCairo  # noqa: E402
+
+APP_ID = "io.github.dominickvale.scribblez.sketch"
+CONFIG = os.path.join(CONFIG_DIR, "sketch.json")
+UA = "Mozilla/5.0 (X11; Linux x86_64) scribblez-sketch/1"
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif", ".heic", ".jxl"}
+
+ICON_FONT = "Symbols Nerd Font, UbuntuMono Nerd Font Propo 12"
+TEXT_FONT = "SF Pro Text 9"
+MONO_FONT = "SF Mono 10"
+G_PREV, G_PLAY, G_PAUSE, G_NEXT = "", "", "", ""
+G_IMAGES, G_FLIP, G_GREY, G_EYE, G_EYE_OFF, G_MORE = "", "", "", "", "", ""
+
+RADIUS = 10
+BTN, TB_H, TB_PAD = 30, 34, 4
+TIMER_W = 64
+BAR_H = 3
+HANDLE = 18                   # resize handle size (inner corner)
+GRIP = 28                     # click-through mode: the eye button that stays clickable
+MIN_W, MIN_H = 330, 220
+HIDE_AFTER = 700              # ms after the pointer leaves before the toolbar hides
+HISTORY = 25                  # images kept for "previous"
+HISTORY_BYTES = 25 << 20
+MAX_DOWNLOAD = 40 << 20
+
+CATS = [  # key, label
+    ("figure-clothed", "Figures, clothed"),
+    ("figure-nude", "Figures, nude"),
+    ("face", "Faces"),
+    ("hands", "Hands"),
+    ("feet", "Feet"),
+    ("animals", "Animals"),
+    ("environment", "Environments"),
+    ("stilllife", "Still life"),
+    ("plants", "Plants"),
+]
+TIMERS = [("No timer", 0), ("30 seconds", 30), ("45 seconds", 45), ("1 minute", 60), ("2 minutes", 120),
+          ("3 minutes", 180), ("5 minutes", 300), ("10 minutes", 600), ("15 minutes", 900)]
+CLASSES = {   # name -> [(seconds, count)]
+    "Class, 30 min  (10×30 s, 5×1 min, 2×5 min, 1×10 min)": [(30, 10), (60, 5), (300, 2), (600, 1)],
+    "Class, 60 min  (10×30 s, 5×1 min, 3×5 min, 1×10 min, 1×20 min)": [(30, 10), (60, 5), (300, 3), (600, 1),
+                                                                       (1200, 1)],
+}
+DEFAULTS = {
+    "monitor": None,          # Hyprland monitor description
+    "x": 40, "y": 80,         # box top left, logical px from the monitor's top left
+    "w": 420, "h": 600,       # box = the most room an image may take
+    "ax": "left", "ay": "top",   # which box corner the image sits in (the one nearest the screen corner)
+    "timer": 60,              # seconds, 0 = none
+    "class": None,            # name in CLASSES: overrides timer
+    "cats": [k for k, _ in CATS],
+    "gender": "any",          # figures: any | female | male
+    "sources": {"loa": True, "sd": True},
+    "folders": [],
+    "flip": False, "grey": False, "ghost": False,
+    "opacity": 1.0,
+}
+
+
+def load_config():
+    try:
+        cfg = json.load(open(CONFIG))
+    except (OSError, ValueError):
+        cfg = {}
+    return {**DEFAULTS, **cfg}
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG)
+
+
+# ---------- colors (tokens from scribblez_common) ----------
+
+def rgba(hexval, alpha=1.0):
+    h = hexval.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return r, g, b, (int(h[6:8], 16) / 255 if len(h) == 8 else 1.0) * alpha
+
+
+def css(hexval):
+    r, g, b, a = rgba(hexval)
+    return f"rgba({round(r * 255)},{round(g * 255)},{round(b * 255)},{a:.3f})"
+
+
+def rounded(cr, x, y, w, h, r):
+    r = min(r, w / 2, h / 2)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5708, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+    cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+    cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+    cr.close_path()
+
+
+def fmt_time(s):
+    s = max(0, int(s + 0.999))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+# ---------- sources (run in worker threads) ----------
+
+def http(url, body=None, json_reply=True):
+    data = None if body is None else json.dumps(body).encode()
+    hdr = {"User-Agent": UA}
+    if body is not None:
+        hdr.update({"Accept": "application/json", "Content-Type": "application/json"})
+    with urllib.request.urlopen(urllib.request.Request(url, data, hdr), timeout=20) as r:
+        raw = r.read(MAX_DOWNLOAD + 1)
+    if len(raw) > MAX_DOWNLOAD:
+        raise ValueError("image too large")
+    if not json_reply:
+        return raw
+    return json.loads(raw) if raw.strip() else None
+
+
+class Sources:
+    """Picks and downloads the next image. Called from one worker thread at a time."""
+    LOA_API = "https://line-of-action.com/api/request-images"
+    LOA = {"figure-clothed": (1, {"category1": "clothed"}), "figure-nude": (1, {"category1": "nude"}),
+           "face": (3, {}), "hands": (4, {"category1": "hands"}), "feet": (4, {"category1": "feet"}),
+           "animals": (2, {"category2": "alive"}), "environment": (5, {}), "stilllife": (6, {})}
+    SD_API = "https://api-test.sketchdaily.net/ReferenceSite/"
+    SD_FILES = "https://files.sketchdaily.net/references"
+    SD = {"figure-clothed": ("FullBodies", "Clothing=true"), "figure-nude": ("FullBodies", "Clothing=false"),
+          "face": ("BodyParts", "BodyPart=Head"), "hands": ("BodyParts", "BodyPart=Hand"),
+          "feet": ("BodyParts", "BodyPart=Foot"), "animals": ("Animals", "Category=Living"),
+          "environment": ("Structures", ""), "plants": ("Vegetation", "")}
+    WEIGHT = {"loa": 4, "sd": 1}   # Line of Action is about ten times bigger
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pools = {}      # LOA request key -> [items]
+        self.loa_seen = set()
+        self.sd_seen = {}    # SD query -> [ids] shown this session
+        self.folders = {}    # folder -> [paths] (None while scanning)
+
+    def scan_folder(self, folder):
+        paths = []
+        for root, dirs, files in os.walk(folder, followlinks=True):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            paths += [os.path.join(root, f) for f in files
+                      if not f.startswith(".") and os.path.splitext(f)[1].lower() in IMAGE_EXT]
+        with self.lock:
+            self.folders[folder] = paths
+
+    def providers(self, cat, cfg):
+        if cat.startswith("dir:"):
+            return [("dir", 1)] if self.folders.get(cat[4:]) else []
+        out = []
+        if cfg["sources"].get("loa", True) and cat in self.LOA:
+            out.append(("loa", self.WEIGHT["loa"]))
+        if cfg["sources"].get("sd", True) and cat in self.SD:
+            out.append(("sd", self.WEIGHT["sd"]))
+        return out
+
+    def fetch(self, cat, cfg):
+        """-> entry dict (data bytes or path, credit, link, source, cat)."""
+        provs = self.providers(cat, cfg)
+        if not provs:
+            raise LookupError("no source for " + cat)
+        src = random.choices([p for p, _ in provs], [w for _, w in provs])[0]
+        return getattr(self, "fetch_" + src)(cat, cfg)
+
+    def fetch_dir(self, cat, cfg):
+        path = random.choice(self.folders[cat[4:]])
+        return {"path": path, "credit": os.path.basename(path), "link": None, "source": "dir", "cat": cat}
+
+    def fetch_loa(self, cat, cfg):
+        tool, extra = self.LOA[cat]
+        body = {"tool_id": tool, "included_taxonomies": [], "excluded_taxonomies": [], **extra}
+        if cat.startswith("figure") and cfg["gender"] != "any":
+            body["category2"] = cfg["gender"]
+        key = json.dumps(body, sort_keys=True)
+        for _ in range(3):
+            with self.lock:
+                pool = self.pools.setdefault(key, [])
+                item = pool.pop() if pool else None
+            if item is None:
+                d = http(self.LOA_API, body) or {}
+                people = {p.get("id"): p for p in d.get("photographerinfo") or []}
+                items = []
+                for it in d.get("imageinfo") or []:
+                    cats = {c for c in it.get("categories") or [] if isinstance(c, str)}
+                    if cats & {"nude", "partial"} and not cats & {"adult", "elder"}:
+                        continue     # nudity only of adults
+                    if it.get("image") and it.get("id") not in self.loa_seen:
+                        cr = it.get("credit") or {}
+                        p = {} if cr.get("hide") else people.get(cr.get("id")) or {}
+                        items.append({"url": it["image"], "id": it["id"], "credit": p.get("name"),
+                                      "link": p.get("website")})
+                random.shuffle(items)
+                with self.lock:
+                    pool += items
+                    item = pool.pop() if pool else None
+                if item is None:
+                    continue
+            self.loa_seen.add(item["id"])
+            data = http(item["url"], json_reply=False)
+            return {"data": data, "credit": item["credit"] or "Line of Action", "link": item["link"],
+                    "source": "Line of Action", "cat": cat}
+        raise LookupError("Line of Action returned nothing")
+
+    def fetch_sd(self, cat, cfg):
+        kind, query = self.SD[cat]
+        if kind == "FullBodies" and cfg["gender"] in ("female", "male"):
+            query += "&Gender=" + cfg["gender"].capitalize()
+        url = f"{self.SD_API}{kind}/Next?{query}"
+        with self.lock:
+            seen = self.sd_seen.setdefault(url, [])
+            body = list(seen)
+        it = http(url, body)
+        if not it or not it.get("file"):
+            with self.lock:
+                seen.clear()      # all shown: start over
+            it = http(url, [])
+        if not it or not it.get("file"):
+            raise LookupError("SketchDaily returned nothing")
+        with self.lock:
+            seen.append(it["id"])
+        data = http(self.SD_FILES + urllib.parse.quote(it["file"]), json_reply=False)
+        p = it.get("photographer") or {}
+        return {"data": data, "credit": p.get("name") or "SketchDaily", "link": p.get("webpage"),
+                "source": "SketchDaily", "cat": cat}
+
+
+# ---------- the overlay ----------
+
+class Overlay:
+    def __init__(self, app):
+        self.app = app
+        self.cfg = load_config()
+        self.t = tokens()
+        self.src = Sources()
+        self.hist = []            # entries; self.pos = the one shown
+        self.pos = -1
+        self.pending = None       # prefetched entry
+        self.fetching = False     # a worker thread is running
+        self.want_show = False    # show the fetched entry as soon as it arrives
+        self.gen = 0              # bumps when filters change: drops fetches started before
+        self.error = None
+        self.surface = None       # current image, decoded for the box: (key, cairo surface, w, h)
+        self.toolbar = False
+        self.hover_btn = None
+        self.press = None         # {"kind": move|resize|button, ...}
+        self.menu_open = False
+        self.timers = {}
+        self.class_step = 0       # index into the expanded class sequence
+        self.running = True       # countdown not paused
+        self.deadline = None      # monotonic end of the current image's time (when running)
+        self.remaining = None     # seconds left (when paused)
+        self.duration = 0
+        self.mon = None           # Gdk.Monitor it is on
+        self.geo = None
+
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.apply_css()
+
+        win = self.win = Gtk.Window()
+        app.add_window(win)
+        win.set_name("scribblez-sketch")
+        win.set_app_paintable(True)
+        if visual := win.get_screen().get_rgba_visual():
+            win.set_visual(visual)
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)   # stays over fullscreen painting apps
+        GtkLayerShell.set_namespace(win, "scribblez-sketch")
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.set_exclusive_zone(win, -1)
+        GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.LEFT, True)
+        win.connect("realize", lambda *_: self.update_input())
+        win.connect("notify::scale-factor", lambda *_: self.redecode())
+
+        a = self.area = Gtk.DrawingArea()
+        a.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK
+                     | Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                     | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.SCROLL_MASK)
+        a.connect("draw", self.draw)
+        a.connect("enter-notify-event", self.on_enter)
+        a.connect("leave-notify-event", self.on_leave)
+        a.connect("motion-notify-event", self.on_motion)
+        a.connect("button-press-event", self.on_press)
+        a.connect("button-release-event", self.on_release)
+        win.add(a)
+        a.show()
+
+        self.place()
+        win.show()
+        self.watch_theme()
+        self.scan_folders()
+        self.next()
+
+    # ----- setup -----
+
+    def apply_css(self):
+        t = self.t
+        self.css.load_from_data(f"""
+        #scribblez-sketch {{ background-color: transparent; }}
+        menu, .menu, .context-menu {{ background-color: {css(t['bg-opaque'])}; color: {css(t['fg'])};
+                 border: 1px solid {css(t['border-color'])}; padding: 4px;
+                 font-family: "SF Pro Text"; font-size: 10pt; }}
+        menu menuitem {{ padding: 4px 10px; border-radius: 6px; color: {css(t['fg'])}; }}
+        menu menuitem:hover {{ background-color: {css(t['selected-bg'])}; color: {css(t['fg'])}; }}
+        menu menuitem:disabled label {{ color: {css(t['muted'])}; }}
+        menu separator {{ background-color: {css(t['field-border'])}; margin: 4px 6px; min-height: 1px; }}
+        menu arrow {{ color: {css(t['muted'])}; }}
+        menu check, menu radio {{ background-color: transparent; background-image: none; border: none;
+                                   box-shadow: none; color: transparent; -gtk-icon-source: none; }}
+        menu check:checked, menu radio:checked {{ color: {css(t['accent'])};
+                                   -gtk-icon-source: -gtk-icontheme("object-select-symbolic"); }}
+        """.encode())
+
+    def watch_theme(self):
+        # settings.json and the colors file (day / night setups often flip a symlink)
+        paths = set(watched_paths())
+        self.theme_mons = []
+        for d in {os.path.dirname(p) for p in paths}:
+            if not os.path.isdir(d):
+                continue
+            mon = Gio.File.new_for_path(d).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+            mon.connect("changed", lambda m, f, o, e: (f.get_path() in paths or (o and o.get_path() in paths))
+                        and self.later("theme", 150, self.reload_theme))
+            self.theme_mons.append(mon)
+
+    def reload_theme(self):
+        self.watch_theme()          # the colors file may be another one now
+        self.t = tokens()
+        self.apply_css()
+        self.area.queue_draw()
+
+    def later(self, name, ms, fn):
+        if name in self.timers:
+            GLib.source_remove(self.timers.pop(name))
+
+        def run():
+            self.timers.pop(name, None)
+            fn()
+            return False
+        self.timers[name] = GLib.timeout_add(ms, run)
+
+    def cancel(self, name):
+        if name in self.timers:
+            GLib.source_remove(self.timers.pop(name))
+
+    def save(self):
+        self.later("save", 400, lambda: save_config(self.cfg))
+
+    def scan_folders(self, only=None):
+        for folder in ([only] if only else self.cfg["folders"]):
+            self.src.folders[folder] = None
+
+            def work(f=folder):
+                self.src.scan_folder(f)
+                GLib.idle_add(self.folder_scanned)
+            threading.Thread(target=work, daemon=True).start()
+
+    def folder_scanned(self):
+        if self.current() is None and not self.fetching:
+            self.next()
+        return False
+
+    # ----- placement -----
+
+    def monitors(self):
+        d = Gdk.Display.get_default()
+        return [d.get_monitor(i) for i in range(d.get_n_monitors())]
+
+    def place(self):
+        mons = self.monitors()
+        desc = {(m["x"], m["y"]): m.get("description") for m in hypr_request("j/monitors") or []}
+        self.descs = {}
+        for m in mons:
+            g = m.get_geometry()
+            self.descs[m] = desc.get((g.x, g.y), m.get_model())
+        mon = next((m for m in mons if self.descs[m] == self.cfg["monitor"]), None) or (mons[0] if mons else None)
+        if mon:
+            self.set_monitor(mon)
+        self.apply_box()
+
+    def set_monitor(self, mon):
+        if mon != self.mon:
+            self.mon = mon
+            GtkLayerShell.set_monitor(self.win, mon)
+        self.geo = mon.get_geometry()
+        self.cfg["monitor"] = self.descs.get(mon) if hasattr(self, "descs") else None
+
+    def apply_box(self):
+        c, g = self.cfg, self.geo
+        if g:
+            c["w"] = int(max(MIN_W, min(c["w"], g.width)))
+            c["h"] = int(max(MIN_H, min(c["h"], g.height)))
+            c["x"] = int(max(0, min(c["x"], g.width - c["w"])))
+            c["y"] = int(max(0, min(c["y"], g.height - c["h"])))
+        self.win.set_size_request(c["w"], c["h"])
+        self.win.resize(c["w"], c["h"])
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.LEFT, c["x"])
+        GtkLayerShell.set_margin(self.win, GtkLayerShell.Edge.TOP, c["y"])
+        self.update_input()
+        self.area.queue_draw()
+
+    def box_origin(self):
+        return self.geo.x + self.cfg["x"], self.geo.y + self.cfg["y"]
+
+    # ----- geometry (surface coordinates) -----
+
+    def aspect(self):
+        e = self.current()
+        if e and e.get("aspect"):
+            return e["aspect"]
+        return 3 / 4
+
+    def img_rect(self, w=None, h=None):
+        W, H = w or self.cfg["w"], h or self.cfg["h"]
+        a = self.aspect()
+        iw, ih = (W, W / a) if W / a <= H else (H * a, H)
+        x = 0 if self.cfg["ax"] == "left" else W - iw
+        y = 0 if self.cfg["ay"] == "top" else H - ih
+        return x, y, iw, ih
+
+    def toolbar_rect(self):
+        x, y, w, h = self.img_rect()
+        tw = TB_PAD * 2 + BTN * 8 + TIMER_W + 8
+        tx = x + 8 if self.cfg["ax"] == "left" else x + w - 8 - tw
+        tx = max(0, min(tx, self.cfg["w"] - tw))
+        ty = y + h - 8 - TB_H
+        return tx, ty, tw, TB_H
+
+    def buttons(self):
+        tx, ty, tw, th = self.toolbar_rect()
+        names = ["prev", "play", "next", "timer", "images", "flip", "grey", "ghost", "more"]
+        out, x = [], tx + TB_PAD
+        for n in names:
+            w = TIMER_W if n == "timer" else BTN
+            if n in ("timer", "images"):
+                x += 4
+            out.append((n, x, ty + (th - BTN) / 2, w, BTN))
+            x += w
+        return out
+
+    def handle_rect(self):
+        x, y, w, h = self.img_rect()
+        hx = x + w - HANDLE if self.cfg["ax"] == "left" else x
+        hy = y + h - HANDLE if self.cfg["ay"] == "top" else y
+        return hx, hy, HANDLE, HANDLE
+
+    def grip_rect(self):
+        x, y, w, h = self.img_rect()
+        gx = x + w - GRIP - 6 if self.cfg["ax"] == "left" else x + 6
+        return gx, y + 6, GRIP, GRIP
+
+    def credit_rect(self):
+        x, y, w, h = self.img_rect()
+        return x, y, w, 26
+
+    @staticmethod
+    def inside(r, px, py, pad=0):
+        x, y, w, h = r
+        return x - pad <= px <= x + w + pad and y - pad <= py <= y + h + pad
+
+    def update_input(self):
+        gw = self.win.get_window()
+        if not gw:
+            return
+        if self.cfg["ghost"]:
+            rects = [self.grip_rect()]
+        else:
+            rects = [self.img_rect()]
+            if self.toolbar:
+                rects.append(self.toolbar_rect())
+        region = cairo.Region()
+        for x, y, w, h in rects:
+            region.union(cairo.RectangleInt(int(x), int(y), int(w + 1), int(h + 1)))
+        if self.press and self.press["kind"] in ("move", "resize"):
+            region = cairo.Region(cairo.RectangleInt(0, 0, self.cfg["w"], self.cfg["h"]))
+        gw.input_shape_combine_region(region, 0, 0)
+
+    # ----- images -----
+
+    def current(self):
+        return self.hist[self.pos] if 0 <= self.pos < len(self.hist) else None
+
+    def selected_cats(self):
+        cats = [c for c in self.cfg["cats"] if not c.startswith("dir:") or c[4:] in self.cfg["folders"]]
+        return [c for c in cats if self.src.providers(c, self.cfg)]
+
+    def fetch(self):
+        """Start fetching one image in a worker thread (result -> self.pending)."""
+        if self.fetching:
+            return
+        cats = self.selected_cats()
+        if not cats:
+            scanning = any(v is None for v in self.src.folders.values())
+            self.error = "Reading your folders…" if scanning else "Nothing to show: pick images in the  menu"
+            self.area.queue_draw()
+            return
+        self.fetching = True
+        gen, cfg = self.gen, dict(self.cfg)
+
+        def work():
+            entry, err = None, None
+            for cat in random.sample(cats, len(cats))[:3]:
+                try:
+                    entry = self.src.fetch(cat, cfg)
+                    break
+                except Exception as e:      # network, API change: try another category
+                    err = e
+            GLib.idle_add(self.fetched, gen, entry, err)
+        threading.Thread(target=work, daemon=True).start()
+
+    def fetched(self, gen, entry, err):
+        self.fetching = False
+        if gen != self.gen:
+            self.fetch_or_show()
+            return False
+        if entry is None:
+            self.error = f"Couldn't load an image ({type(err).__name__}), retrying…"
+            self.area.queue_draw()
+            self.later("retry", 8000, self.fetch_or_show)
+            return False
+        self.error = None
+        self.pending = entry
+        if self.want_show:
+            self.want_show = False
+            self.show_pending()
+        return False
+
+    def fetch_or_show(self):
+        if self.want_show and self.pending:
+            self.want_show = False
+            self.show_pending()
+        elif self.want_show or not self.pending:
+            self.fetch()
+
+    def show_pending(self):
+        entry, self.pending = self.pending, None
+        self.hist.append(entry)
+        # keep the history short (count and bytes)
+        while len(self.hist) > HISTORY or (len(self.hist) > 2 and
+                                          sum(len(e.get("data") or b"") for e in self.hist) > HISTORY_BYTES):
+            self.hist.pop(0)
+        self.pos = len(self.hist) - 1
+        self.show_current(new=True)
+        self.fetch()          # prefetch the next one
+
+    def next(self):
+        if self.pos < len(self.hist) - 1:      # after "previous": go forward through the history
+            self.pos += 1
+            self.show_current(new=True)
+            return
+        if self.pending:
+            self.show_pending()
+        else:
+            self.want_show = True
+            self.fetch()
+            self.area.queue_draw()
+
+    def prev(self):
+        if self.pos > 0:
+            self.pos -= 1
+            self.show_current(new=True)
+
+    def filters_changed(self):
+        """Categories / sources / gender changed: the prefetched image may no longer fit."""
+        self.gen += 1
+        self.pending = None
+        self.save()
+        if not self.fetching:
+            self.fetch()
+
+    def show_current(self, new=False):
+        self.surface = None
+        self.redecode()
+        if new:
+            self.start_countdown()
+        self.update_input()
+        self.area.queue_draw()
+
+    def redecode(self):
+        """Decode the current image at the size it is shown (one decoded copy in memory)."""
+        e = self.current()
+        if not e:
+            return
+        s = self.win.get_scale_factor()
+        maxw, maxh = self.cfg["w"] * s, self.cfg["h"] * s
+        try:
+            if "data" in e:
+                loader = GdkPixbuf.PixbufLoader()
+
+                def prepared(ld, w, h):
+                    k = min(maxw / w, maxh / h, 1.0)
+                    ld.set_size(max(1, round(w * k)), max(1, round(h * k)))
+                loader.connect("size-prepared", prepared)
+                loader.write(e["data"])
+                loader.close()
+                pix = loader.get_pixbuf()
+            else:
+                pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(e["path"], maxw, maxh, True)
+            pix = pix.apply_embedded_orientation() or pix
+        except GLib.Error as err:
+            self.error = f"Can't read this image ({err.message})"
+            self.surface = None
+            self.area.queue_draw()
+            return
+        pw, ph = pix.get_width(), pix.get_height()
+        k = min(maxw / pw, maxh / ph, 1.0)
+        if k < 0.999:                # rotated by EXIF: fit again
+            pix = pix.scale_simple(max(1, round(pw * k)), max(1, round(ph * k)), GdkPixbuf.InterpType.BILINEAR)
+        e["aspect"] = pix.get_width() / pix.get_height()
+        if self.cfg["grey"]:
+            g = pix.copy()
+            pix.saturate_and_pixelate(g, 0.0, False)
+            pix = g
+        if self.cfg["flip"]:
+            pix = pix.flip(True)
+        self.error = None
+        self.surface = Gdk.cairo_surface_create_from_pixbuf(pix, 1, None)
+        self.surface_size = (pix.get_width(), pix.get_height())
+        self.update_input()
+        self.area.queue_draw()
+
+    # ----- countdown -----
+
+    def sequence(self):
+        steps = []
+        for secs, n in CLASSES.get(self.cfg["class"]) or []:
+            steps += [secs] * n
+        return steps
+
+    def start_countdown(self):
+        self.cancel("tick")
+        seq = self.sequence()
+        if seq:
+            if self.class_step >= len(seq):
+                self.class_step = 0
+            self.duration = seq[self.class_step]
+        else:
+            self.duration = self.cfg["timer"]
+        if not self.duration:
+            self.deadline = self.remaining = None
+            return
+        if self.running:
+            self.deadline = time.monotonic() + self.duration
+            self.remaining = None
+            self.schedule_tick()
+        else:
+            self.deadline, self.remaining = None, self.duration
+
+    def left(self):
+        if self.deadline is not None:
+            return max(0.0, self.deadline - time.monotonic())
+        return self.remaining
+
+    def schedule_tick(self):
+        # often enough that the progress line moves ~1 px per redraw, never more than 4 times a second
+        w = max(1, self.img_rect()[2])
+        ms = int(min(1000, max(250, self.duration * 1000 / w)))
+        self.later("tick", ms, self.tick)
+
+    def tick(self):
+        left = self.left()
+        if left is None:
+            return
+        if left <= 0:
+            seq = self.sequence()
+            if seq:
+                self.class_step += 1
+                if self.class_step >= len(seq):      # class over: stop on the last image
+                    self.class_step = 0
+                    self.running = False
+                    self.deadline, self.remaining = None, None
+                    self.error = "Class done"
+                    self.area.queue_draw()
+                    return
+            self.next()
+            return
+        self.queue_countdown_draw()
+        self.schedule_tick()
+
+    def queue_countdown_draw(self):
+        x, y, w, h = self.img_rect()
+        self.area.queue_draw_area(int(x), int(y + h - BAR_H - 1), int(w) + 1, BAR_H + 2)
+        if self.toolbar:
+            for n, bx, by, bw, bh in self.buttons():
+                if n == "timer":
+                    self.area.queue_draw_area(int(bx), int(by), int(bw), int(bh))
+
+    def toggle_pause(self):
+        if self.running:
+            self.running = False
+            self.remaining = self.left()
+            self.deadline = None
+            self.cancel("tick")
+        else:
+            self.running = True
+            if self.error == "Class done":
+                self.error = None
+                self.next()
+            elif self.remaining is not None:
+                self.deadline = time.monotonic() + self.remaining
+                self.remaining = None
+                self.schedule_tick()
+        self.area.queue_draw()
+
+    def set_timer(self, secs=None, klass=None):
+        self.cfg["timer"] = secs if secs is not None else self.cfg["timer"]
+        self.cfg["class"] = klass
+        self.class_step = 0
+        self.save()
+        self.start_countdown()
+        self.area.queue_draw()
+
+    # ----- input -----
+
+    def on_enter(self, _w, ev):
+        self.cancel("hide-toolbar")
+        if not self.cfg["ghost"] and not self.toolbar:
+            self.toolbar = True
+            self.update_input()
+            self.area.queue_draw()
+
+    def on_leave(self, _w, ev):
+        if ev.detail != Gdk.NotifyType.INFERIOR:
+            self.later("hide-toolbar", HIDE_AFTER, self.hide_toolbar)
+        if self.hover_btn:
+            self.hover_btn = None
+            self.area.queue_draw()
+
+    def hide_toolbar(self):
+        if self.menu_open or self.press:
+            return
+        self.toolbar = False
+        self.update_input()
+        self.area.queue_draw()
+
+    def btn_at(self, x, y):
+        if self.cfg["ghost"]:
+            return "ghost" if self.inside(self.grip_rect(), x, y) else None
+        if not self.toolbar:
+            return None
+        for n, bx, by, bw, bh in self.buttons():
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                return n
+        if self.inside(self.toolbar_rect(), x, y):
+            return "bar"
+        return None
+
+    def on_motion(self, _w, ev):
+        p = self.press
+        if p and p["kind"] in ("move", "resize") and ev.state & Gdk.ModifierType.BUTTON1_MASK:
+            pos = hypr_request("j/cursorpos")
+            if pos:
+                (self.drag_move if p["kind"] == "move" else self.drag_resize)(pos["x"], pos["y"])
+            return True
+        if not self.toolbar and not self.cfg["ghost"]:
+            self.on_enter(None, None)
+        b = self.btn_at(ev.x, ev.y)
+        if b != self.hover_btn:
+            self.hover_btn = b
+            self.area.queue_draw()
+        return True
+
+    def on_press(self, _w, ev):
+        if ev.type != Gdk.EventType.BUTTON_PRESS:
+            return True
+        b = self.btn_at(ev.x, ev.y)
+        if ev.button == 3:
+            self.more_menu(ev)
+            return True
+        if ev.button != 1:
+            return True
+        if b:
+            self.press = {"kind": "button", "name": b}
+            return True
+        pos = hypr_request("j/cursorpos")
+        if not pos or not self.geo:
+            return True
+        ox, oy = self.box_origin()
+        if self.inside(self.handle_rect(), ev.x, ev.y, pad=4) and not self.cfg["ghost"]:
+            ix, iy, iw, ih = self.img_rect()
+            # the image corner nearest the screen corner stays where it is
+            anchor = (ox + (ix if self.cfg["ax"] == "left" else ix + iw),
+                      oy + (iy if self.cfg["ay"] == "top" else iy + ih))
+            self.press = {"kind": "resize", "anchor": anchor, "w0": self.cfg["w"], "h0": self.cfg["h"],
+                          "iw0": iw, "ih0": ih, "aspect": self.aspect(), "moved": False}
+        elif self.inside(self.credit_rect(), ev.x, ev.y) and self.toolbar and (self.current() or {}).get("link"):
+            self.press = {"kind": "button", "name": "credit"}
+            return True
+        else:
+            self.mons = [(m, m.get_geometry()) for m in self.monitors()]
+            self.press = {"kind": "move", "grab": (pos["x"] - ox, pos["y"] - oy), "start": (pos["x"], pos["y"]),
+                          "moved": False}
+        self.update_input()
+        return True
+
+    def on_release(self, _w, ev):
+        p, self.press = self.press, None
+        if not p or ev.button != 1:
+            return True
+        if p["kind"] == "button":
+            if self.btn_at(ev.x, ev.y) == p["name"] or p["name"] == "credit":
+                self.click(p["name"], ev)
+        elif p["kind"] == "move" and p["moved"]:
+            self.settle_alignment()
+            self.save()
+        elif p["kind"] == "resize" and p["moved"]:
+            self.cancel("resize")
+            self.apply_box()
+            self.redecode()
+            if self.deadline is not None:
+                self.schedule_tick()
+            self.save()
+        self.update_input()
+        return True
+
+    def drag_move(self, px, py):
+        p = self.press
+        if not p["moved"] and abs(px - p["start"][0]) + abs(py - p["start"][1]) < 5:
+            return
+        p["moved"] = True
+        mon = next((m for m, g in self.mons if g.x <= px < g.x + g.width and g.y <= py < g.y + g.height), None)
+        if mon and mon != self.mon:
+            self.set_monitor(mon)
+        g = self.geo
+        self.cfg["x"] = int(px - p["grab"][0] - g.x)
+        self.cfg["y"] = int(py - p["grab"][1] - g.y)
+        self.apply_box()
+
+    def settle_alignment(self):
+        """After a move: the image goes to the box corner nearest the screen corner, without moving on screen."""
+        c, g = self.cfg, self.geo
+        ix, iy, iw, ih = self.img_rect()
+        gx, gy = c["x"] + ix, c["y"] + iy        # image top left on the monitor
+        ax = "left" if c["x"] + c["w"] / 2 < g.width / 2 else "right"
+        ay = "top" if c["y"] + c["h"] / 2 < g.height / 2 else "bottom"
+        if (ax, ay) != (c["ax"], c["ay"]):
+            c["ax"], c["ay"] = ax, ay
+            nx, ny, _w, _h = self.img_rect()
+            c["x"], c["y"] = int(gx - nx), int(gy - ny)
+            self.apply_box()
+
+    def drag_resize(self, px, py):
+        p = self.press
+        p["moved"] = True
+        ax, ay = p["anchor"]
+        neww = max(abs(px - ax), abs(py - ay) * p["aspect"])
+        k = max(neww / max(1, p["iw0"]), 0.05)
+        g = self.geo
+        w = int(max(MIN_W, min(p["w0"] * k, g.width)))
+        h = int(max(MIN_H, min(p["h0"] * k, g.height)))
+        c = self.cfg
+        c["w"], c["h"] = w, h
+        c["x"] = int((ax - g.x) if c["ax"] == "left" else (ax - g.x - w))
+        c["y"] = int((ay - g.y) if c["ay"] == "top" else (ay - g.y - h))
+        # the surface is resized at most ~25 times a second while dragging
+        if "resize" not in self.timers:
+            self.later("resize", 40, self.apply_box)
+
+    def click(self, name, ev):
+        if name == "prev":
+            self.prev()
+        elif name == "next":
+            self.next()
+        elif name == "play":
+            self.toggle_pause()
+        elif name == "timer":
+            self.timer_menu(ev)
+        elif name == "images":
+            self.images_menu(ev)
+        elif name in ("flip", "grey"):
+            self.cfg[name] = not self.cfg[name]
+            self.save()
+            self.redecode()
+        elif name == "ghost":
+            self.cfg["ghost"] = not self.cfg["ghost"]
+            self.toolbar = not self.cfg["ghost"]
+            self.save()
+            self.update_input()
+            self.area.queue_draw()
+        elif name == "more":
+            self.more_menu(ev)
+        elif name == "credit":
+            link = (self.current() or {}).get("link")
+            if link:
+                subprocess.Popen(["xdg-open", link], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # ----- menus -----
+
+    def popup(self, menu, ev):
+        self.menu_open = True
+
+        def done(*_):
+            self.menu_open = False
+            self.later("hide-toolbar", HIDE_AFTER, self.hide_toolbar)
+        menu.connect("deactivate", done)
+        menu.attach_to_widget(self.area, None)
+        menu.show_all()
+        menu.popup_at_pointer(ev)
+
+    def item(self, menu, label, fn=None, sensitive=True):
+        it = Gtk.MenuItem(label=label)
+        it.set_sensitive(sensitive)
+        if fn:
+            it.connect("activate", lambda *_: fn())
+        menu.append(it)
+        return it
+
+    def radio(self, menu, options, current, fn):
+        group = None
+        for name, val in options:
+            r = Gtk.RadioMenuItem.new_with_label_from_widget(group, name)
+            group = r
+            r.set_active(val == current)
+            r.connect("toggled", lambda w, v=val: w.get_active() and fn(v))
+            menu.append(r)
+
+    def sticky_check(self, menu, label, active, fn, sensitive=True):
+        """A check item that keeps the menu open (to pick several)."""
+        it = Gtk.CheckMenuItem(label=label)
+        it.set_active(active)
+        it.set_sensitive(sensitive)
+        it.connect("toggled", lambda w: fn(w.get_active()))
+
+        def release(w, _ev):
+            w.set_active(not w.get_active())
+            return True
+        it.connect("button-release-event", release)
+        menu.append(it)
+        return it
+
+    def timer_menu(self, ev):
+        menu = Gtk.Menu()
+        cur = None if self.cfg["class"] else self.cfg["timer"]
+        self.radio(menu, TIMERS, cur, lambda v: self.set_timer(secs=v))
+        menu.append(Gtk.SeparatorMenuItem())
+        self.radio(menu, [(n, n) for n in CLASSES], self.cfg["class"], lambda v: self.set_timer(klass=v))
+        self.popup(menu, ev)
+
+    def toggle_cat(self, cat, on):
+        cats = [c for c in self.cfg["cats"] if c != cat]
+        if on:
+            cats.append(cat)
+        self.cfg["cats"] = cats
+        self.filters_changed()
+
+    def all_cats(self):
+        return [k for k, _ in CATS] + ["dir:" + f for f in self.cfg["folders"]]
+
+    def images_menu(self, ev):
+        c = self.cfg
+        menu = Gtk.Menu()
+        checks = {}
+
+        def set_all(on):     # a plain item: the menu closes, so the checks need no update
+            c["cats"] = self.all_cats() if on else []
+            self.filters_changed()
+        self.item(menu, "All", lambda: set_all(True))
+        menu.append(Gtk.SeparatorMenuItem())
+        for key, label in CATS:
+            avail = bool(self.src.providers(key, c))
+            checks[key] = self.sticky_check(menu, label, key in c["cats"],
+                                            lambda on, k=key: self.toggle_cat(k, on), sensitive=avail)
+        gender = Gtk.MenuItem(label="Figures: " + {"any": "everyone", "female": "women", "male": "men"}[c["gender"]])
+        sub = Gtk.Menu()
+        self.radio(sub, [("Everyone", "any"), ("Women", "female"), ("Men", "male")], c["gender"],
+                   lambda v: (c.update(gender=v), self.filters_changed()))
+        gender.set_submenu(sub)
+        menu.append(gender)
+        menu.append(Gtk.SeparatorMenuItem())
+        for folder in c["folders"]:
+            paths = self.src.folders.get(folder)
+            n = "…" if paths is None else str(len(paths))
+            key = "dir:" + folder
+            checks[key] = self.sticky_check(menu, f"{os.path.basename(folder.rstrip('/')) or folder}  ({n})",
+                                            key in c["cats"], lambda on, k=key: self.toggle_cat(k, on),
+                                            sensitive=bool(paths))
+        self.item(menu, "Add folder…", self.add_folder)
+        if c["folders"]:
+            rm = Gtk.MenuItem(label="Remove folder")
+            sub = Gtk.Menu()
+            for folder in c["folders"]:
+                self.item(sub, folder, lambda f=folder: self.remove_folder(f))
+            rm.set_submenu(sub)
+            menu.append(rm)
+        menu.append(Gtk.SeparatorMenuItem())
+        for key, label in (("loa", "Line of Action"), ("sd", "SketchDaily")):
+            self.sticky_check(menu, f"Source: {label}", c["sources"].get(key, True),
+                              lambda on, k=key: (c["sources"].__setitem__(k, on), self.filters_changed()))
+        self.item(menu, "None", lambda: set_all(False))
+        self.popup(menu, ev)
+
+    def add_folder(self):
+        dlg = Gtk.FileChooserDialog(title="Add an image folder", action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Add", Gtk.ResponseType.ACCEPT)
+        dlg.set_current_folder(os.path.expanduser("~"))
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            folder = dlg.get_filename()
+            if folder and folder not in self.cfg["folders"]:
+                self.cfg["folders"].append(folder)
+                self.cfg["cats"].append("dir:" + folder)
+                self.scan_folders(only=folder)
+                self.filters_changed()
+        dlg.destroy()
+
+    def remove_folder(self, folder):
+        self.cfg["folders"] = [f for f in self.cfg["folders"] if f != folder]
+        self.cfg["cats"] = [c for c in self.cfg["cats"] if c != "dir:" + folder]
+        self.src.folders.pop(folder, None)
+        self.filters_changed()
+
+    def more_menu(self, ev):
+        c = self.cfg
+        menu = Gtk.Menu()
+        op = Gtk.MenuItem(label=f"Opacity: {round(c['opacity'] * 100)}%")
+        sub = Gtk.Menu()
+        self.radio(sub, [(f"{v}%", v / 100) for v in (100, 85, 70, 55, 40, 25)], c["opacity"],
+                   lambda v: (c.update(opacity=v), self.save(), self.area.queue_draw()))
+        op.set_submenu(sub)
+        menu.append(op)
+        e = self.current() or {}
+        self.item(menu, f"Photographer: {e.get('credit') or '-'}",
+                  lambda: self.click("credit", None), sensitive=bool(e.get("link")))
+        if e.get("path"):
+            self.item(menu, "Copy file path", lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(e["path"], -1))
+        menu.append(Gtk.SeparatorMenuItem())
+        self.item(menu, "Reset size and position", self.reset_box)
+        self.item(menu, "Close  (Super+Ctrl+G)", self.app.quit)
+        self.popup(menu, ev)
+
+    def reset_box(self):
+        for k in ("x", "y", "w", "h", "ax", "ay"):
+            self.cfg[k] = DEFAULTS[k]
+        self.apply_box()
+        self.redecode()
+        self.save()
+
+    # ----- drawing -----
+
+    def text(self, cr, s, font, color, x, y, w=None, h=None, center=True):
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription.from_string(font))
+        layout.set_text(s, -1)
+        if w and not center:
+            layout.set_width(int(w * Pango.SCALE))
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+        _ink, lg = layout.get_pixel_extents()
+        cr.set_source_rgba(*color)
+        if center:
+            cr.move_to(x + (w - lg.width) / 2 - lg.x, y + (h - lg.height) / 2 - lg.y)
+        else:
+            cr.move_to(x, y + (h - lg.height) / 2 - lg.y)
+        PangoCairo.show_layout(cr, layout)
+        return lg.width
+
+    def draw(self, _area, cr):
+        t, c = self.t, self.cfg
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        x, y, w, h = self.img_rect()
+        cr.push_group()
+        # image (or the empty card while loading)
+        rounded(cr, x + 0.5, y + 0.5, w - 1, h - 1, RADIUS)
+        cr.save()
+        cr.clip_preserve()
+        if self.surface:
+            sw, sh = self.surface_size
+            cr.save()
+            cr.translate(x, y)
+            cr.scale(w / sw, h / sh)
+            cr.set_source_surface(self.surface, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_GOOD)
+            cr.paint()
+            cr.restore()
+        else:
+            cr.set_source_rgba(*rgba(t["bg"]))
+            cr.paint()
+        cr.restore()
+        cr.set_line_width(1)
+        cr.set_source_rgba(*rgba(t["border-color"]))
+        cr.stroke()
+
+        # countdown line
+        left = self.left()
+        if left is not None and self.duration:
+            frac = max(0.0, min(1.0, left / self.duration))
+            cr.save()
+            rounded(cr, x + 0.5, y + 0.5, w - 1, h - 1, RADIUS)
+            cr.clip()
+            cr.set_source_rgba(*rgba(t["accent"], 0.9 if self.running else 0.45))
+            cr.rectangle(x, y + h - BAR_H, w * frac, BAR_H)
+            cr.fill()
+            cr.restore()
+
+        # status (loading / errors)
+        msg = self.error or ("Loading…" if self.want_show or (not self.surface and self.fetching) else None)
+        if msg:
+            fd = Pango.FontDescription.from_string(TEXT_FONT)
+            layout = PangoCairo.create_layout(cr)
+            layout.set_font_description(fd)
+            layout.set_text(msg, -1)
+            _i, lg = layout.get_pixel_extents()
+            pw, ph = min(lg.width + 24, w - 16), 26
+            px, py = x + (w - pw) / 2, y + (h - ph) / 2 if not self.surface else y + 10
+            rounded(cr, px, py, pw, ph, 6)
+            cr.set_source_rgba(*rgba(t["bg-opaque"], 0.92))
+            cr.fill()
+            self.text(cr, msg, TEXT_FONT, rgba(t["fg"]), px, py, pw, ph)
+
+        if c["ghost"]:
+            self.draw_grip(cr)
+        elif self.toolbar:
+            self.draw_toolbar(cr)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(c["opacity"])
+        return True
+
+    def draw_grip(self, cr):
+        t = self.t
+        gx, gy, gw, gh = self.grip_rect()
+        hov = self.hover_btn == "ghost"
+        cr.arc(gx + gw / 2, gy + gh / 2, gw / 2, 0, 6.2832)
+        cr.set_source_rgba(*rgba(t["bg-opaque"], 0.9 if hov else 0.6))
+        cr.fill()
+        self.text(cr, G_EYE_OFF, ICON_FONT, rgba(t["accent"] if hov else t["muted"]), gx, gy, gw, gh)
+
+    def draw_toolbar(self, cr):
+        t, c = self.t, self.cfg
+        e = self.current() or {}
+        # credit
+        if e.get("credit"):
+            x, y, w, _h = self.credit_rect()
+            label = e["credit"] + (f"  ·  {e['source']}" if e.get("source") not in (None, "dir", e["credit"]) else "")
+            layout = PangoCairo.create_layout(cr)
+            layout.set_font_description(Pango.FontDescription.from_string(TEXT_FONT))
+            layout.set_text(label, -1)
+            _i, lg = layout.get_pixel_extents()
+            pw = min(lg.width + 18, w - 16)
+            px = x + 8 if c["ax"] == "left" else x + w - 8 - pw
+            rounded(cr, px, y + 8, pw, 22, 6)
+            cr.set_source_rgba(*rgba(t["bg"], 0.85))
+            cr.fill()
+            self.text(cr, label, TEXT_FONT, rgba(t["fg"] if e.get("link") else t["muted"]), px + 9, y + 8,
+                      pw - 18, 22, center=False)
+        # bar
+        tx, ty, tw, th = self.toolbar_rect()
+        rounded(cr, tx + 0.5, ty + 0.5, tw - 1, th - 1, 8)
+        cr.set_source_rgba(*rgba(t["bg"]))
+        cr.fill_preserve()
+        cr.set_line_width(1)
+        cr.set_source_rgba(*rgba(t["border-color"]))
+        cr.stroke()
+        glyphs = {"prev": G_PREV, "play": G_PAUSE if self.running else G_PLAY, "next": G_NEXT,
+                  "images": G_IMAGES, "flip": G_FLIP, "grey": G_GREY, "ghost": G_EYE, "more": G_MORE}
+        on = {"flip": c["flip"], "grey": c["grey"]}
+        for n, bx, by, bw, bh in self.buttons():
+            if n == self.hover_btn:
+                rounded(cr, bx + 1, by + 1, bw - 2, bh - 2, 6)
+                cr.set_source_rgba(*rgba(t["selected-bg"]))
+                cr.fill()
+            if n == "timer":
+                left = self.left()
+                seq = self.sequence()
+                if left is not None and self.duration:
+                    s = fmt_time(left)
+                else:
+                    s = "∞" if not seq else "–"
+                self.text(cr, s, MONO_FONT, rgba(t["fg"]), bx, by, bw, bh)
+                if seq:
+                    self.text(cr, f"{min(self.class_step + 1, len(seq))}/{len(seq)}", "SF Pro Text 6",
+                              rgba(t["muted"]), bx, by + bh - 9, bw, 9)
+            else:
+                col = t["accent"] if on.get(n) or n == self.hover_btn else t["fg"]
+                self.text(cr, glyphs[n], ICON_FONT, rgba(col), bx, by, bw, bh)
+        # resize handle: two short diagonal lines in the inner corner
+        hx, hy, hw, hh = self.handle_rect()
+        cr.set_source_rgba(*rgba(t["accent"], 0.9))
+        cr.set_line_width(1.5)
+        sx = 1 if c["ax"] == "left" else -1
+        sy = 1 if c["ay"] == "top" else -1
+        cx = hx + (hw - 4 if sx > 0 else 4)
+        cy = hy + (hh - 4 if sy > 0 else 4)
+        for d in (5, 10):
+            cr.move_to(cx - sx * d, cy)
+            cr.line_to(cx, cy - sy * d)
+        cr.stroke()
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.ov = None
+
+    def do_command_line(self, cmdline):
+        args = cmdline.get_arguments()[1:]
+        cmd = args[0] if args else "toggle"
+        first = self.ov is None
+        if cmd not in ("toggle", "quit", "next", "prev", "pause", "toolbar"):
+            cmdline.printerr(__doc__)
+            return 2
+        if first:
+            if cmd in ("quit",):
+                return 0
+            self.ov = Overlay(self)
+            return 0
+        if cmd in ("toggle", "quit"):
+            self.quit()
+        elif cmd == "next":
+            self.ov.next()
+        elif cmd == "prev":
+            self.ov.prev()
+        elif cmd == "pause":
+            self.ov.toggle_pause()
+        elif cmd == "toolbar":         # show the toolbar without hovering (screenshots, tests)
+            self.ov.on_enter(None, None)
+        return 0
+
+    def do_shutdown(self):
+        if self.ov:
+            save_config(self.ov.cfg)
+        Gtk.Application.do_shutdown(self)
+
+
+def main():
+    app = App()
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (app.quit(), False)[1])
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (app.quit(), False)[1])
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pen pressure
+GenericName=Scribblez pressure curve
+Comment=Edit the pen pressure curve as a graph, applied live
+Keywords=pen;pressure;curve;tablet;opentabletdriver;scribblez;
+Exec=@BINDIR@/scribblez-pressure
+Icon=input-tablet
+Terminal=false
+Categories=Graphics;Settings;
